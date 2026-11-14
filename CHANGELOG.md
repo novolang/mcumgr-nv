@@ -5,6 +5,22 @@ All notable changes to mcumgr-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-11-14
+
+- `smpout` and `smpsess.answer`: a transport that sends a response in pieces can have the next
+  request arrive before the last response has gone, and a client that keeps several upload requests
+  in flight (the window of nRF Connect Device Manager's uploader) got no answer to the ones that
+  came early.  The session now holds a queue of responses (`Smp.out`, `smp_buf_bytes` bytes of
+  RAM more than before), `answer` executes the request and queues its response, and the transport
+  takes the oldest first.  A request that is not an upload and comes while a response waits is
+  refused with EBUSY, and an upload request that finds the queue without room is answered with the
+  offset the server expects, which is what a request at the wrong offset is answered with; either
+  is a response of its own.  `tests/queue_tests.nv` has 8 tests.
+- `smpsim.restart` erases the three state words of the image that leaves slot A in a swap, unless
+  its trial failed, as novoboot's bootloader does (`orbit/novoboot`, `swaprec.nv`): an image that
+  a request had marked pending and confirmed was swapped back in at the next plain reset after the
+  update that replaced it was confirmed.  `tests/image_tests.nv` has the cases (three tests: the marks of a swap, the marks of a failed trial, and which request marks an image confirmed).
+
 ## 0.1.1 — 2026-11-14
 
 - `smpfrag`: the receiver of a packet carried in pieces with no end mark, as the

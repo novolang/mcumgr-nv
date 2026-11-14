@@ -1,0 +1,64 @@
+// smpout: the responses that wait to be sent, in the order their requests came.
+//
+// A transport that sends a response in pieces, as Bluetooth Low Energy does, can have the next request
+// arrive before the last response is gone, and a client that keeps several requests in flight (the
+// window of nRF Connect Device Manager's uploader) expects each answered, in order.  The session writes
+// each response into `s.tx` as before and `smpsess.answer` moves it here, so `s.tx` is free for the
+// next request while the transport sends the oldest response.
+//
+// The queue is one fixed buffer.  A response is its length in two bytes, big-endian, and its bytes; the
+// responses follow one another.  The transport reads the oldest with `front_len` and `front_byte`, and
+// `pop` removes it once it is sent.  Nothing here allocates.
+
+use smphdr
+
+// The queue's buffer is the type of the session's other buffers, so that the code that handles them is shared.  A response
+// with its two length bytes takes 2 more than the packet, so the queue holds a response of up to `smp_buf_bytes` - 2 bytes
+// when nothing else waits, and several answers to an upload request (about 30 bytes each) when they are small.
+pub alias OutBuf = SmpBuf
+
+// The bytes still free.
+pub @tier(embedded)
+fn free(var q: OutBuf) -> Int
+    q.capacity() - q.len()
+
+// Appends the first `n` bytes of `t` as one response.  False, and nothing appended, when they do not fit.
+pub @tier(embedded)
+fn push(var q: OutBuf, var t: SmpBuf, n: Int) -> Bool
+    if n < 1 or n > 65535 or free(var q) < n + 2
+        return false
+    let _ = q.push(((n >> 8) & 0xFF) as u8)
+    let _ = q.push((n & 0xFF) as u8)
+    for i in 0..n
+        let _ = q.push(t[i])
+    true
+
+// The length of the oldest response, 0 when none waits.
+pub @tier(embedded)
+fn front_len(var q: OutBuf) -> Int
+    if q.len() < 2
+        return 0
+    ((q[0] as Int) << 8) | (q[1] as Int)
+
+// Byte `i` of the oldest response.
+pub @tier(embedded)
+fn front_byte(var q: OutBuf, i: Int) -> Int
+    q[2 + i] as Int
+
+// Removes the oldest response.
+pub @tier(embedded)
+fn pop(var q: OutBuf)
+    let n = front_len(var q) + 2
+    if n > q.len()
+        q.clear()
+        return
+    let left = q.len() - n
+    for i in 0..left
+        q[i] = q[i + n]
+    for _k in 0..n
+        let _ = q.pop()
+
+// Removes every response.
+pub @tier(embedded)
+fn clear(var q: OutBuf)
+    q.clear()

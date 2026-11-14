@@ -4,8 +4,7 @@
 // in static storage, and every function takes it by address.  It holds the
 // buffer a request is reassembled in, the buffer a response is written to,
 // the receiver of the serial framing and the progress of an image upload.
-// Its size is fixed by the configuration keys `smp_buf_bytes` (twice) and
-// the constants below; smpbudget.nv holds the sum to the total of
+// Its size is fixed by the configuration keys `smp_buf_bytes` (three times) and the constants below; smpbudget.nv holds the sum to the total of
 // `novo config explain`.
 //
 // The progress of an upload is the whole of the state an upload needs in
@@ -14,6 +13,7 @@
 
 use smphdr
 use smpserial
+use smpout
 
 // The bytes a page of an upload holds before it is written to the slot.
 pub const PAGE_BYTES = 512
@@ -55,6 +55,8 @@ pub @value
 struct Smp
     rx: SmpBuf
     tx: SmpBuf
+    // The responses waiting to be sent, oldest first (smpout.nv).
+    out: OutBuf
     link: SerialRx
     up: ImgUp
     // Set by a reset request: the program resets after the response is sent.
@@ -65,7 +67,7 @@ struct Smp
 
 // A session with nothing received and no upload.
 pub fn session() -> Smp
-    Smp { rx: Vec.new(), tx: Vec.new(), link: smpserial.rx_new(), up: idle(), reset_after: false,
+    Smp { rx: Vec.new(), tx: Vec.new(), out: Vec.new(), link: smpserial.rx_new(), up: idle(), reset_after: false,
           requests: 0, errors: 0 }
 
 // An upload that has not started.

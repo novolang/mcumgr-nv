@@ -11,6 +11,15 @@
 // receiver and, when the byte completes a request, answers it on the same
 // port.  A reset request resets after its response is written.
 //
+// `answer` is `handle` for a transport that sends a response in pieces and can have the next request arrive
+// before the last response has gone: it moves the response into the queue of `smpout.nv`, which the transport
+// empties oldest first.  A request that comes while responses wait is executed only when it is a write of an
+// upload (the request a client keeps several of in flight) and the queue has room for its answer.  An upload
+// request that finds the room gone is answered with the offset the server expects and nothing taken, which is the
+// answer to an upload request at the wrong offset and makes the client send the chunk again; any other request
+// is refused with EBUSY, since a client sends such a request after the answer to the last one.  Either is a
+// response of its own.  A response that finds no room in the queue is not sent and is counted as an error.
+//
 // The three stores are the device's: an `ImageStore`, an `OsInfo` and a
 // `FileStore`.  Nothing here allocates.
 
@@ -22,6 +31,7 @@ use smpstate
 use smpimg
 use smpos
 use smpfs
+use smpout
 
 // The response to the `n`-byte request in `s.rx`, written to `s.tx`.  Answers
 // the length of the response, 0 when there is none.
@@ -47,6 +57,37 @@ pub fn handle<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, fi
     if h.group == GROUP_FS
         return smpfs.handle(files, var s, h)
     smprsp.error(var s.tx, h, false, ENOTSUP)
+
+// The room an upload request's answer needs in the queue: its header and a map of `off` and `match`.
+const UPLOAD_ANSWER_BYTES = 64
+
+// Whether the header is that of a write of an image upload.
+fn is_upload(h: SmpHdr) -> Bool
+    h.group == GROUP_IMAGE and h.op == OP_WRITE and h.id == 1
+
+// Moves the `m` bytes of the response in `s.tx` to the queue.  Answers `m`, or 0 when there was no response or it did
+// not fit.
+fn enqueue(var s: Smp, m: Int) -> Int
+    if m < 1
+        return 0
+    if smpout.push(var s.out, var s.tx, m)
+        return m
+    s.errors = s.errors + 1
+    0
+
+// The response to the `n`-byte request in `s.rx`, queued behind the responses that wait.  Answers the length of the
+// response queued, 0 when there is none.
+pub fn answer<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, files: F, var s: Smp,
+                                                               n: Int) -> Int [mutate, e, f, g]
+    let h = smphdr.hdr_read(var s.rx)
+    let waiting = s.out.len() > 0
+    if waiting and h.ok and not (is_upload(h) and smpout.free(var s.out) >= UPLOAD_ANSWER_BYTES)
+        s.requests = s.requests + 1
+        if is_upload(h)
+            return enqueue(var s, smpimg.upload_offset(var s, h))
+        s.errors = s.errors + 1
+        return enqueue(var s, smprsp.error(var s.tx, h, false, EBUSY))
+    enqueue(var s, handle(img, os, files, var s, n))
 
 // Hands the byte `b` of the line to the session.  Answers true when the byte
 // completed a request, which has then been answered on `port`.

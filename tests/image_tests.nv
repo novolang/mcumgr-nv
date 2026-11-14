@@ -413,3 +413,97 @@ fn test_every_power_cut_during_an_upload_leaves_an_upload_that_can_continue() [i
             test.assert(holds(0, old))
             cuts = cuts + 1
     println("  power-cut loop: ${cuts} cuts of ${total} operations, every one continued to a whole image")
+
+@test
+fn test_the_image_that_left_slot_a_carries_no_marks_into_slot_b() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img2 = image(0x01020003, 1500, 1)
+    let img5 = image(0x01050000, 1500, 5)
+    put_slot(0, old)
+
+    test.case("an update is tested and swapped in, and the other row is confirmed before it confirms itself")
+    test.assert_eq(upload(img2, 200, 100), 0)
+    test.assert_eq(state_write(hash_of(img2), false), 0)
+    test.assert_eq(smpsim.restart(ram), 2)
+    test.assert_eq(state_write(hash_of(old), true), 0)
+
+    test.case("the trial is reverted, and the old image runs with the marks of the request that returned it")
+    test.assert_eq(smpsim.restart(ram), 3)
+    test.assert(holds(0, old))
+
+    test.case("a second update confirmed outright is swapped in")
+    test.assert_eq(upload(img5, 200, 100), 0)
+    test.assert_eq(state_write(hash_of(img5), true), 0)
+    test.assert_eq(smpsim.restart(ram), 2)
+    test.assert(holds(0, img5))
+
+    test.case("the old image waits in slot B with no mark: it is not pending, and a plain reset swaps nothing")
+    let t = list_images()
+    test.assert_eq(smpcbor.find(var s.tx, SMP_HDR_BYTES, "images").arg, 2)
+    let b = entry(1)
+    test.assert_eq(slot_of(b), 1)
+    test.assert(not has_flag(b, "pending"))
+    test.assert(not has_flag(b, "permanent"))
+    test.assert(not has_flag(b, "confirmed"))
+    test.assert_eq(bootram.peek(1, 0xF0), 0xFF)
+    test.assert_eq(bootram.peek(1, 0xF4), 0xFF)
+    test.assert_eq(bootram.peek(1, 0xF8), 0xFF)
+    test.assert_eq(smpsim.restart(ram), 0)
+    test.assert(holds(0, img5))
+    test.assert(holds(1, old))
+
+@test
+fn test_a_failed_trial_keeps_its_marks_in_slot_b() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img = image(0x01020003, 1500, 1)
+    put_slot(0, old)
+    test.assert_eq(upload(img, 200, 100), 0)
+    test.assert_eq(state_write(hash_of(img), false), 0)
+    test.assert_eq(smpsim.restart(ram), 2)
+
+    test.case("the trial never confirmed: the next reset reverts it, and it stays pending and tried in slot B")
+    test.assert_eq(smpsim.restart(ram), 3)
+    test.assert_eq(bootram.peek(1, 0xF0), 0x50)
+    test.assert_eq(bootram.peek(1, 0xF4), 0x54)
+    test.assert_eq(bootram.peek(1, 0xF8), 0xFF)
+    test.assert_eq(smpsim.restart(ram), 0)
+
+    test.case("a later update swapped in leaves the image that ran in slot A with no marks")
+    let img2 = image(0x01030000, 1500, 2)
+    test.assert_eq(upload(img2, 200, 100), 0)
+    test.assert_eq(state_write(hash_of(img2), true), 0)
+    test.assert_eq(smpsim.restart(ram), 2)
+    test.assert_eq(bootram.peek(1, 0xF0), 0xFF)
+
+@test
+fn test_only_a_confirm_that_names_the_staged_image_marks_it_confirmed() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img = image(0x01020003, 1500, 1)
+    put_slot(0, old)
+    test.assert_eq(upload(img, 200, 100), 0)
+
+    test.case("a test names the staged image: its pending word is programmed and its confirmed word is not")
+    test.assert_eq(state_write(hash_of(img), false), 0)
+    test.assert_eq(bootram.peek(1, 0xF0), 0x50)
+    test.assert_eq(bootram.peek(1, 0xF8), 0xFF)
+    let e = entry(1)
+    test.assert(has_flag(e, "pending"))
+    test.assert(not has_flag(e, "confirmed"))
+
+    test.case("a test that names the running image changes nothing")
+    let ops = bootram.ops()
+    test.assert_eq(state_write(hash_of(old), false), 0)
+    test.assert_eq(bootram.ops(), ops)
+    test.assert_eq(bootram.peek(1, 0xF8), 0xFF)
+
+    test.case("a confirm that names the running image confirms it and leaves the staged image alone")
+    test.assert_eq(state_write(hash_of(old), true), 0)
+    test.assert_eq(bootram.peek(1, 0xF8), 0xFF)
+    test.assert_eq(bootram.peek(0, 0xF8), 0x43)
+
+    test.case("a confirm that names the staged image programs its confirmed word")
+    test.assert_eq(state_write(hash_of(img), true), 0)
+    test.assert_eq(bootram.peek(1, 0xF8), 0x43)

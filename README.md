@@ -114,11 +114,12 @@ length, the group, the sequence number and the command.  The body is the map
 | `smpcbor` | A key looked up in a flat CBOR map, and heads, strings and pairs written, over `cborhead`. |
 | `smprsp` | The frame of a response, and an error in the `rc` form or the `err` form. |
 | `smpserial` | The console framing: the receiver, the sender, the CRC-16. |
-| `smpstate` | The session: two packet buffers, the receiver and the progress of an upload. |
+| `smpstate` | The session: two packet buffers, the queue of responses that wait, the receiver and the progress of an upload. |
 | `smpimg` | The image group and the `ImageStore` trait it asks of a device. |
 | `smpos` | The OS group and the `OsInfo` trait. |
 | `smpfs` | The file group, the `FileStore` trait and `NoFiles`. |
-| `smpsess` | `handle`, which answers one request, and `feed`, which takes one byte of a line. |
+| `smpsess` | `handle`, which answers one request, `answer`, which queues the response behind the ones that wait, and `feed`, which takes one byte of a line. |
+| `smpout` | The queue of responses that wait to be sent, oldest first. |
 | `smpboot` | `ImageStore` over novoboot's slot writer, for a board and for slots in RAM. |
 | `smpram` | A `FileStore` that keeps one file in RAM. |
 | `smpbudget` | The RAM the configuration keys add up to. |
@@ -196,12 +197,18 @@ packet into `sess.rx` and calls `smpsess.handle`, which leaves the response in
 ## Running on a microcontroller
 
 The modules `smphdr`, `smpcbor`, `smprsp`, `smpserial`, `smpfrag`, `smpstate`,
-`smpimg`, `smpos`, `smpfs`, `smpsess`, `smpboot`, `smpram` and `smpbudget`
+`smpout`, `smpimg`, `smpos`, `smpfs`, `smpsess`, `smpboot`, `smpram` and `smpbudget`
 build for a microcontroller with no heap allocation after start-up, on the
 embedded tier.  `smpfrag` is for a transport that carries a packet in pieces and
 marks no end, such as Bluetooth Low Energy: `rx_byte` puts the pieces together
 in the session's request buffer by the Data Length of the first, `room` and
-`next_piece` cut a response by the link's ATT_MTU.  The GATT service itself is
+`next_piece` cut a response by the link's ATT_MTU.  Such a link can have the next
+request arrive before the last response has gone, and a client may keep several
+upload requests in flight: `smpsess.answer` answers each, queues its response in
+`smpout`, and the transport sends the oldest first.  A request that is not an upload
+and comes while a response waits is refused with EBUSY; an upload request that finds
+the queue without room is answered with the offset the server expects, which makes
+the client send the chunk again.  The GATT service itself is
 in the package noble-services (`smp_gatt`), which asks a server like the one in
 orbit/noble-examples/pc/fota_product.nv for the bytes.
 `tests/embedded_probe.nv` builds them for a Cortex-M4 and, under QEMU, frames
@@ -221,11 +228,11 @@ size comes from three configuration keys, written in a config file under a
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `smp_buf_bytes` | 512 | The buffer a request is reassembled in and the buffer a response is written to, each. |
+| `smp_buf_bytes` | 512 | The buffer a request is reassembled in, the buffer a response is written to and the queue of responses that wait each. |
 | `chunk_bytes` | 256 | The most file octets one download response carries. |
 | `max_file_bytes` | 1024 | The largest file the RAM file store holds. |
 
-`novo config explain` prints the storage they cost: with the defaults 1,664
+`novo config explain` prints the storage they cost: with the defaults 2,176
 bytes for the session's buffers and 1,024 for the RAM file store.
 
 The size of the two device programs and of two programs to compare them with,
@@ -330,7 +337,8 @@ novo test tests/cbor_tests.nv      #  7: the header and the flat maps
 novo test tests/serial_tests.nv    #  3: the CRC-16 and the framing
 novo test tests/session_tests.nv   #  9: requests through the framing, the OS group, errors
 novo test tests/fs_tests.nv        #  8: the file group
-novo test tests/image_tests.nv     # 12: the image group, resume, a power cut at every flash operation
+novo test tests/image_tests.nv     # 15: the image group, resume, a power cut at every flash operation, the marks of a swap
+novo test tests/queue_tests.nv     #  8: requests in flight, answered in order through the queue of responses
 novo test tests/store_tests.nv     #  5: the image store called out of order and with a failing flash
 novo test tests/edge_tests.nv      # 10: lines and requests a server must survive
 novo test tests/client_tests.nv    # 14: the client, a socket, a pipe and a device

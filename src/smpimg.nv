@@ -338,6 +338,10 @@ fn upload_answer(var s: Smp, h: SmpHdr) -> Int
         smpcbor.put_uint(var s.tx, "off", s.up.next)
     smprsp.finish(var s.tx)
 
+// The answer to an upload request that is not taken: the offset the server expects next.
+pub fn upload_offset(var s: Smp, h: SmpHdr) -> Int
+    upload_answer(var s, h)
+
 // A first request: learns the file, and either carries on with the image
 // staged in slot 1 or begins a new upload.  Answers true when the request is
 // answered by the offset to resume from, with nothing taken.

@@ -373,8 +373,8 @@ fn test_the_values_the_parts_start_from() [io, mutate]
 
 @test
 fn test_the_storage_the_schema_counts_is_the_storage_the_session_takes() [io, mutate]
-    test.assert_eq(smpbudget.session_bytes(), 1664)
-    test.assert_eq(smpbudget.total_bytes(), 1664 + 1024)
+    test.assert_eq(smpbudget.session_bytes(), 1664 + 512)
+    test.assert_eq(smpbudget.total_bytes(), 1664 + 512 + 1024)
 
 // ── A restart that finds the image on trial ─────────────────────────────
 

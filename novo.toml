@@ -1,6 +1,6 @@
 [package]
 name        = "mcumgr-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "The server half of SMP, the Simple Management Protocol of MCUmgr, for a device with no heap allocator: the 8-byte header, flat CBOR maps read and written over cbor-nv's head codec, the image, OS and file groups as traits a device implements, the console framing of the serial transport, an image store over the novoboot slot writer, and a host client that speaks the same frames to a pty or a TCP socket."
 license     = "Apache-2.0"
 stability   = "experimental"
@@ -68,8 +68,8 @@ default    = 512
 min        = 128
 max        = 4096
 unit       = "bytes"
-bytes_expr = "smp_buf_bytes * 2 + 512 + 128"
-doc        = "size of the buffer one request is reassembled in and of the buffer one response is written to, in octets; the answer of the OS group's parameters request"
+bytes_expr = "smp_buf_bytes * 3 + 512 + 128"
+doc        = "size of the buffer one request is reassembled in, of the buffer one response is written to and of the queue of responses that wait to be sent, in octets; the answer of the OS group's parameters request"
 
 [config.chunk_bytes]
 type       = "int"

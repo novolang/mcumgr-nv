@@ -6,8 +6,9 @@
 // from `mcumgr_nv.CONFIG.budget_bytes()`, the total the `bytes_expr` and
 // `bytes` fields of the schema give (`novo config explain` prints it).
 //
-// A session holds the buffer a request is reassembled in and the buffer a
-// response is written to, `smp_buf_bytes` each, the page an upload gathers
+// A session holds the buffer a request is reassembled in, the buffer a
+// response is written to and the queue of responses that wait to be sent
+// (`smp_buf_bytes` each), the page an upload gathers
 // (512 bytes) and the line buffer of the serial receiver (128 bytes).  The
 // RAM file store holds a file of `max_file_bytes`.  The counts are payload
 // bytes: the length word of each buffer and the other fields of the session
@@ -22,7 +23,7 @@ const LINE_BYTES_HELD = 128
 // The storage of the session's buffers.
 pub @tier(embedded)
 const fn session_bytes() -> Int
-    mcumgr_nv.CONFIG.SMP_BUF_BYTES * 2 + PAGE_BYTES_HELD + LINE_BYTES_HELD
+    mcumgr_nv.CONFIG.SMP_BUF_BYTES * 3 + PAGE_BYTES_HELD + LINE_BYTES_HELD
 
 // The storage of every key of the schema, in bytes.
 pub @tier(embedded)
