@@ -1,0 +1,132 @@
+// frag_tests: a packet carried in pieces, as over Bluetooth Low Energy.
+//
+//   novo test tests/frag_tests.nv
+//
+// The packets are headers written with smphdr and bodies of counting bytes,
+// fed to the receiver a byte at a time, as the pieces of a link arrive.
+
+use std.test
+use smphdr
+use smpfrag
+
+var rx: SmpBuf = Vec.new()
+
+// The packet of a header for `len` bytes of body, then `len` counting bytes.
+fn packet(len: Int, seq: Int) -> SmpBuf
+    var p: SmpBuf = Vec.new()
+    smphdr.hdr_put(var p, smphdr.hdr(smphdr.OP_WRITE, 0, len, smphdr.GROUP_IMAGE, seq, 1))
+    for i in 0..len
+        let _ = p.push((i & 0x7F) as u8)
+    p
+
+// Feeds the packet to `rx` a byte at a time, taking the packet out as soon
+// as it is whole.  Answers how many packets were whole.
+fn feed(var p: SmpBuf) -> Int [mutate]
+    var whole = 0
+    for i in 0..p.len()
+        let n = smpfrag.rx_byte(var rx, p[i] as Int)
+        if n > 0
+            whole = whole + 1
+            rx.clear()
+    whole
+
+@test
+fn test_a_packet_is_whole_at_the_byte_its_header_says() [mutate]
+    rx.clear()
+    var p = packet(13, 7)
+    test.case("the bytes before the last answer 0")
+    for i in 0..p.len() - 1
+        test.assert_eq(smpfrag.rx_byte(var rx, p[i] as Int), 0)
+    test.case("the last byte answers the length of the packet, header included")
+    test.assert_eq(smpfrag.rx_byte(var rx, p[p.len() - 1] as Int), 21)
+    test.assert_eq(rx.len(), 21)
+    test.assert_eq(rx[6] as Int, 7)
+    test.case("a packet with no body is whole at the eighth byte")
+    rx.clear()
+    var h = packet(0, 3)
+    for i in 0..7
+        test.assert_eq(smpfrag.rx_byte(var rx, h[i] as Int), 0)
+    test.assert_eq(smpfrag.rx_byte(var rx, h[7] as Int), 8)
+
+@test
+fn test_packets_that_follow_each_other_are_read_one_by_one() [mutate]
+    rx.clear()
+    var a = packet(40, 1)
+    var b = packet(0, 2)
+    var c = packet(300, 3)
+    test.assert_eq(feed(var a), 1)
+    test.assert_eq(feed(var b), 1)
+    test.assert_eq(feed(var c), 1)
+    test.assert_eq(rx.len(), 0)
+
+@test
+fn test_a_header_that_cannot_start_a_packet_is_dropped() [mutate]
+    rx.clear()
+    var p = packet(4, 9)
+    // Reserved bits set: not a header of this protocol.
+    p[0] = 0xE0 as u8
+    for i in 0..7
+        test.assert_eq(smpfrag.rx_byte(var rx, p[i] as Int), 0)
+    test.assert_eq(smpfrag.rx_byte(var rx, p[7] as Int), smpfrag.FRAG_BAD_HEADER)
+    test.assert_eq(rx.len(), 0)
+    // A version this protocol does not define.
+    var q = packet(4, 9)
+    q[0] = 0x18 as u8
+    for i in 0..7
+        let _ = smpfrag.rx_byte(var rx, q[i] as Int)
+    test.assert_eq(smpfrag.rx_byte(var rx, q[7] as Int), smpfrag.FRAG_BAD_HEADER)
+    test.case("the bytes after it start a packet")
+    var good = packet(2, 4)
+    test.assert_eq(feed(var good), 1)
+
+@test
+fn test_a_packet_larger_than_the_buffer_is_dropped() [mutate]
+    rx.clear()
+    var p = packet(0, 5)
+    let big = rx.capacity()
+    p[2] = ((big >> 8) & 0xFF) as u8
+    p[3] = (big & 0xFF) as u8
+    for i in 0..7
+        test.assert_eq(smpfrag.rx_byte(var rx, p[i] as Int), 0)
+    test.assert_eq(smpfrag.rx_byte(var rx, p[7] as Int), smpfrag.FRAG_TOO_LARGE)
+    test.assert_eq(rx.len(), 0)
+    test.case("one that fills the buffer exactly is whole")
+    let fits = rx.capacity() - 8
+    var f = packet(fits, 6)
+    test.assert_eq(feed(var f), 1)
+
+@test
+fn test_bytes_after_a_whole_packet_that_is_not_taken_out_are_dropped() [mutate]
+    rx.clear()
+    var p = packet(rx.capacity() - 8, 8)
+    var whole = 0
+    for i in 0..p.len()
+        whole = smpfrag.rx_byte(var rx, p[i] as Int)
+    test.assert_eq(whole, rx.capacity())
+    test.assert_eq(smpfrag.rx_byte(var rx, 0x55), smpfrag.FRAG_TOO_LARGE)
+    test.assert_eq(rx.len(), 0)
+
+@test
+fn test_a_piece_is_the_mtu_less_the_att_header_and_no_more_than_a_value_holds()
+    test.assert_eq(smpfrag.room(23, 244), 20)
+    test.assert_eq(smpfrag.room(247, 244), 244)
+    test.assert_eq(smpfrag.room(247, 100), 100)
+    test.case("a link that has not told its MTU, or told a nonsense one, still moves")
+    test.assert_eq(smpfrag.room(0, 244), 1)
+    test.assert_eq(smpfrag.room(3, 244), 1)
+    test.assert_eq(smpfrag.room(247, 0), 1)
+
+@test
+fn test_the_pieces_of_a_response_add_up_to_the_response()
+    var sent = 0
+    var pieces = 0
+    for _i in 0..64
+        let n = smpfrag.next_piece(512, sent, 244)
+        if n > 0
+            sent = sent + n
+            pieces = pieces + 1
+    test.assert_eq(sent, 512)
+    test.assert_eq(pieces, 3)
+    test.assert_eq(smpfrag.next_piece(512, 512, 244), 0)
+    test.assert_eq(smpfrag.next_piece(10, 0, 20), 10)
+    test.assert_eq(smpfrag.next_piece(10, 12, 20), 0)

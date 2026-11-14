@@ -1,0 +1,73 @@
+// smpfrag: a packet in pieces, for a transport that carries it a piece at a
+// time and gives no mark for the end.
+//
+// Bluetooth Low Energy is such a transport.  Zephyr's SMP transport page
+// says a message too large for one write is split with no added framing, and
+// that GATT keeps the order, so the Data Length in the header of the first
+// piece is enough to know where the packet ends.  The pieces are sized by the
+// link, one ATT write or one notification each: the ATT_MTU less 3 bytes.
+//
+// `rx_byte` takes the bytes of the pieces one at a time and holds one packet,
+// in the buffer the session reads its request from.  A packet that is whole
+// is answered by its length.  Bytes that follow a whole packet in the same
+// piece start the next packet, which the caller reads after it has taken the
+// first out of the buffer.  A header that cannot start a packet, and a packet
+// that does not fit the buffer, empty the buffer and are answered with a
+// negative number, so that the bytes after them are read as the start of a
+// packet.  `room` is how many bytes of a piece the link carries.  Nothing
+// here allocates.
+
+use smphdr
+
+// What `rx_byte` answers for a packet that does not fit the buffer.
+pub const FRAG_TOO_LARGE = 0 - 1
+// What `rx_byte` answers for eight bytes that are not the header of a packet.
+pub const FRAG_BAD_HEADER = 0 - 2
+
+// The next byte of a packet, appended to `b`.  Answers the length of the
+// packet when this byte completes it, 0 when more bytes are wanted,
+// FRAG_TOO_LARGE or FRAG_BAD_HEADER when the bytes held are dropped.
+pub @tier(embedded)
+fn rx_byte(var b: SmpBuf, v: Int) -> Int
+    match b.push((v & 0xFF) as u8)
+        Ok(_) => ()
+        Err(_) =>
+            b.clear()
+            return FRAG_TOO_LARGE
+    if b.len() < SMP_HDR_BYTES
+        return 0
+    let h = smphdr.hdr_read(var b)
+    if not h.ok
+        b.clear()
+        return FRAG_BAD_HEADER
+    let total = SMP_HDR_BYTES + h.len
+    if total > b.capacity()
+        b.clear()
+        return FRAG_TOO_LARGE
+    if b.len() == total
+        return total
+    0
+
+// The bytes a piece carries on a link whose ATT_MTU is `mtu`, when a value
+// holds at most `value_bytes`: the MTU less the 3 bytes of the ATT header, and
+// no more than the value holds.  At least 1, so that a link that has not told
+// its MTU still moves.
+pub @tier(embedded)
+fn room(mtu: Int, value_bytes: Int) -> Int
+    var n = mtu - 3
+    if n > value_bytes
+        n = value_bytes
+    if n < 1
+        n = 1
+    n
+
+// The bytes of the next piece of a packet of `total` bytes of which `sent`
+// are gone: `room`, or what is left when that is less, 0 when all are gone.
+pub @tier(embedded)
+fn next_piece(total: Int, sent: Int, room: Int) -> Int
+    let left = total - sent
+    if left <= 0
+        return 0
+    if left < room
+        return left
+    room

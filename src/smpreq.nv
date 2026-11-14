@@ -13,16 +13,19 @@ use smphdr
 use smpcbor
 
 // Starts a request in `b`.
+@tier(app)
 fn start(var b: SmpBuf, op: Int, group: Int, id: Int, seq: Int, ver: Int)
     b.clear()
     smphdr.hdr_put(var b, smphdr.hdr(op, ver, 0, group, seq, id))
 
 // Sets the length of the body and answers the packet's length.
+@tier(app)
 fn close(var b: SmpBuf) -> Int
     smphdr.hdr_set_len(var b, b.len() - SMP_HDR_BYTES)
     b.len()
 
 // Appends the byte string `data` of `n` bytes from `from` under `key`.
+@tier(app)
 fn put_bytes(var b: SmpBuf, key: Str, data: Bytes, from: Int, n: Int)
     smpcbor.put_text(var b, key)
     smpcbor.put_head(var b, MAJOR_BYTES, n)
@@ -30,6 +33,7 @@ fn put_bytes(var b: SmpBuf, key: Str, data: Bytes, from: Int, n: Int)
         let _ = b.push((bytes.byte_at(data, from + i) ?? 0) as u8)
 
 // An echo request.
+@tier(app)
 pub fn echo(var b: SmpBuf, seq: Int, ver: Int, text: Str) -> Int
     start(var b, OP_WRITE, GROUP_OS, 0, seq, ver)
     smpcbor.put_head(var b, MAJOR_MAP, 1)
@@ -37,29 +41,35 @@ pub fn echo(var b: SmpBuf, seq: Int, ver: Int, text: Str) -> Int
     close(var b)
 
 // A request with an empty map for `id` of `group`.
+@tier(app)
 pub fn plain(var b: SmpBuf, op: Int, group: Int, id: Int, seq: Int, ver: Int) -> Int
     start(var b, op, group, id, seq, ver)
     smpcbor.put_head(var b, MAJOR_MAP, 0)
     close(var b)
 
 // A reset request.
+@tier(app)
 pub fn reset(var b: SmpBuf, seq: Int, ver: Int) -> Int
     plain(var b, OP_WRITE, GROUP_OS, 5, seq, ver)
 
 // A parameters request.
+@tier(app)
 pub fn params(var b: SmpBuf, seq: Int, ver: Int) -> Int
     plain(var b, OP_READ, GROUP_OS, 6, seq, ver)
 
 // An image list request.
+@tier(app)
 pub fn image_list(var b: SmpBuf, seq: Int, ver: Int) -> Int
     plain(var b, OP_READ, GROUP_IMAGE, 0, seq, ver)
 
 // An image erase request.
+@tier(app)
 pub fn image_erase(var b: SmpBuf, seq: Int, ver: Int) -> Int
     plain(var b, OP_WRITE, GROUP_IMAGE, 5, seq, ver)
 
 // A state write: `hash` is the 32 bytes of the image, or empty for none, and
 // `confirm` says whether to confirm the image or to test it.
+@tier(app)
 pub fn image_state(var b: SmpBuf, seq: Int, ver: Int, hash: Bytes, confirm: Bool) -> Int
     start(var b, OP_WRITE, GROUP_IMAGE, 0, seq, ver)
     if bytes.len(hash) > 0
@@ -73,6 +83,7 @@ pub fn image_state(var b: SmpBuf, seq: Int, ver: Int, hash: Bytes, confirm: Bool
 // An upload request carrying the `n` bytes of `file` from `off`.  The first
 // request, at `off` 0, also carries the length of the file and its SHA-256
 // `sha`.
+@tier(app)
 pub fn image_upload(var b: SmpBuf, seq: Int, ver: Int, file: Bytes, off: Int, n: Int, sha: Bytes,
                     upgrade: Bool) -> Int
     start(var b, OP_WRITE, GROUP_IMAGE, 1, seq, ver)
@@ -96,6 +107,7 @@ pub fn image_upload(var b: SmpBuf, seq: Int, ver: Int, file: Bytes, off: Int, n:
     close(var b)
 
 // A file upload request carrying the `n` bytes of `file` from `off`.
+@tier(app)
 pub fn fs_upload(var b: SmpBuf, seq: Int, ver: Int, name: Str, file: Bytes, off: Int, n: Int) -> Int
     start(var b, OP_WRITE, GROUP_FS, 0, seq, ver)
     var pairs = 3
@@ -110,6 +122,7 @@ pub fn fs_upload(var b: SmpBuf, seq: Int, ver: Int, name: Str, file: Bytes, off:
     close(var b)
 
 // A file download request for the bytes at `off`.
+@tier(app)
 pub fn fs_download(var b: SmpBuf, seq: Int, ver: Int, name: Str, off: Int) -> Int
     start(var b, OP_READ, GROUP_FS, 0, seq, ver)
     smpcbor.put_head(var b, MAJOR_MAP, 2)
@@ -118,6 +131,7 @@ pub fn fs_download(var b: SmpBuf, seq: Int, ver: Int, name: Str, off: Int) -> In
     close(var b)
 
 // A file status request.
+@tier(app)
 pub fn fs_status(var b: SmpBuf, seq: Int, ver: Int, name: Str) -> Int
     start(var b, OP_READ, GROUP_FS, 1, seq, ver)
     smpcbor.put_head(var b, MAJOR_MAP, 1)
@@ -128,6 +142,7 @@ pub fn fs_status(var b: SmpBuf, seq: Int, ver: Int, name: Str) -> Int
 
 // The code a response carries: the top-level `rc`, else the `rc` of the
 // `err` map, else 0.
+@tier(app)
 pub fn rc_of(var b: SmpBuf) -> Int
     let top = smpcbor.uint_or(var b, SMP_HDR_BYTES, "rc", 0 - 1)
     if top >= 0
@@ -138,10 +153,12 @@ pub fn rc_of(var b: SmpBuf) -> Int
     0
 
 // The unsigned integer under `key` of the response, or `fallback`.
+@tier(app)
 pub fn uint_of(var b: SmpBuf, key: Str, fallback: Int) -> Int
     smpcbor.uint_or(var b, SMP_HDR_BYTES, key, fallback)
 
 // The text string under `key`, or "" when there is none.
+@tier(app)
 pub fn text_of(var b: SmpBuf, key: Str) -> Str
     let f = smpcbor.find(var b, SMP_HDR_BYTES, key)
     if not f.found or f.major != MAJOR_TEXT

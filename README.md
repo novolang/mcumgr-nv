@@ -195,9 +195,15 @@ packet into `sess.rx` and calls `smpsess.handle`, which leaves the response in
 
 ## Running on a microcontroller
 
-The modules `smphdr`, `smpcbor`, `smprsp`, `smpserial`, `smpstate`, `smpimg`,
-`smpos`, `smpfs`, `smpsess`, `smpboot`, `smpram` and `smpbudget` build for a
-microcontroller with no heap allocation after start-up, on the embedded tier.
+The modules `smphdr`, `smpcbor`, `smprsp`, `smpserial`, `smpfrag`, `smpstate`,
+`smpimg`, `smpos`, `smpfs`, `smpsess`, `smpboot`, `smpram` and `smpbudget`
+build for a microcontroller with no heap allocation after start-up, on the
+embedded tier.  `smpfrag` is for a transport that carries a packet in pieces and
+marks no end, such as Bluetooth Low Energy: `rx_byte` puts the pieces together
+in the session's request buffer by the Data Length of the first, `room` and
+`next_piece` cut a response by the link's ATT_MTU.  The GATT service itself is
+in the package noble-services (`smp_gatt`), which asks a server like the one in
+orbit/noble-examples/pc/fota_product.nv for the bytes.
 `tests/embedded_probe.nv` builds them for a Cortex-M4 and, under QEMU, frames
 an echo request and a parameters request, feeds them to a session and decodes
 the responses.  The device programs in `examples/` build for the nRF52832-DK

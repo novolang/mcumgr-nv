@@ -25,6 +25,7 @@ use std.fs
 use smpclient
 use smppack
 
+@tier(app)
 fn usage() [io]
     eprintln("usage: mcumgr-nv (--tcp HOST:PORT | --dev PATH) [--timeout MS] [--tries N] COMMAND")
     eprintln("  echo TEXT | params | reset | image list | image upload FILE | image test HASH")
@@ -32,6 +33,7 @@ fn usage() [io]
     eprintln("usage: mcumgr-nv pack IMAGE -o PACKAGE | unpack PACKAGE -o IMAGE")
 
 // The value after flag `name`, or `fallback`.
+@tier(app)
 pub fn flag(args: [Str], name: Str, fallback: Str) -> Str
     for i in 0..args.len()
         if args[i] == name and i + 1 < args.len()
@@ -39,6 +41,7 @@ pub fn flag(args: [Str], name: Str, fallback: Str) -> Str
     fallback
 
 // The arguments with the flags that take a value, and their values, removed.
+@tier(app)
 pub fn words(args: [Str]) -> [Str]
     var out: [Str] = []
     var skip = false
@@ -52,6 +55,7 @@ pub fn words(args: [Str]) -> [Str]
     out
 
 // The bytes of the hex string, empty when it is not one.
+@tier(app)
 pub fn from_hex(s: Str) -> Bytes
     var out: [Int] = []
     if str.len(s) % 2 != 0
@@ -74,6 +78,7 @@ pub fn from_hex(s: Str) -> Bytes
     bytes.from_byte_list(out)
 
 // Writes `data` to the file `path`.
+@tier(app)
 pub fn write_file(path: Str, data: Bytes) -> Bool [fs]
     var all: [Int] = []
     for i in 0..bytes.len(data)
@@ -88,6 +93,7 @@ pub fn write_file(path: Str, data: Bytes) -> Bool [fs]
                 None    => true
 
 // pack and unpack need no server.
+@tier(app)
 fn files(args: [Str], w: [Str]) -> Int [io, fs]
     let out = flag(args, "-o", "")
     if w.len() < 2 or out == ""
@@ -108,6 +114,7 @@ fn files(args: [Str], w: [Str]) -> Int [io, fs]
             0
 
 // The upload of the file `path`.
+@tier(app)
 fn upload<W: Wire[e]>(wire: W, path: Str, ms: Int, tries: Int) -> Int [io, fs, e, mutate]
     match fs.read_bytes(path)
         None    =>
@@ -117,6 +124,7 @@ fn upload<W: Wire[e]>(wire: W, path: Str, ms: Int, tries: Int) -> Int [io, fs, e
             smpclient.image_upload(wire, b, 0, ms, tries)
 
 // The upload of the file `path` as the file `name`.
+@tier(app)
 fn put_file<W: Wire[e]>(wire: W, path: Str, name: Str, ms: Int,
                         tries: Int) -> Int [io, fs, e, mutate]
     match fs.read_bytes(path)
@@ -128,6 +136,7 @@ fn put_file<W: Wire[e]>(wire: W, path: Str, name: Str, ms: Int,
 
 // The image commands: list, upload, test, confirm, erase.  Answers -2 for
 // words that are none of them.
+@tier(app)
 fn image<W: Wire[e]>(wire: W, w: [Str], ms: Int, tries: Int) -> Int [io, fs, e, mutate]
     if w[1] == "list"
         return smpclient.image_list(wire, ms, tries)
@@ -146,6 +155,7 @@ fn image<W: Wire[e]>(wire: W, w: [Str], ms: Int, tries: Int) -> Int [io, fs, e, 
 
 // Runs the command in `w` over the wire.  Answers the code of the command,
 // -1 when no answer came and -2 when the words are no command.
+@tier(app)
 pub fn command<W: Wire[e]>(wire: W, w: [Str], ms: Int, tries: Int) -> Int [io, fs, e, mutate]
     if w.len() >= 2 and w[0] == "echo"
         return smpclient.echo(wire, w[1], ms, tries)
@@ -162,6 +172,7 @@ pub fn command<W: Wire[e]>(wire: W, w: [Str], ms: Int, tries: Int) -> Int [io, f
     0 - 2
 
 // The exit status for the code `rc` of a command.
+@tier(app)
 pub fn status(rc: Int) -> Int [io]
     if rc == 0
         return 0
@@ -175,6 +186,7 @@ pub fn status(rc: Int) -> Int [io]
     1
 
 // The program: the arguments, without the program's name, to its exit status.
+@tier(app)
 pub fn run(args: [Str]) -> Int [io, fs, net, mutate]
     let w = words(args)
     if w.len() < 1

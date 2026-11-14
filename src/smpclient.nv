@@ -36,6 +36,7 @@ var tcp_at        = 0
 
 // Waits up to `ms` for the socket and reads what it holds into `tcp_in`.
 // Answers whether there is a byte to take.
+@tier(app)
 fn refill(sock: Sock, ms: Int) -> Bool [net, mutate]
     if not net.fd_wait_readable(sock, ms)
         return false
@@ -53,9 +54,11 @@ pub struct TcpWire
     sock: Sock
 
 impl Wire[net, mutate] for TcpWire
+    @tier(app)
     fn send(self, data: Bytes) -> Bool [net, mutate]
         net.send_bytes(self.sock, data)
 
+    @tier(app)
     fn recv(self, ms: Int) -> Int [net, mutate]
         if tcp_at >= tcp_in.len() and not refill(self.sock, ms)
             return 0 - 1
@@ -69,21 +72,25 @@ struct DevWire
     fd: Int
 
 impl Wire[io] for DevWire
+    @tier(app)
     fn send(self, data: Bytes) -> Bool [io]
         proc.write(self.fd, bytes.to_str(data)) == bytes.len(data)
 
+    @tier(app)
     fn recv(self, ms: Int) -> Int [io]
         if proc.poll(self.fd, ms) == 0
             return 0 - 1
         proc.read_byte(self.fd)
 
 // Connects to `host:port`.
+@tier(app)
 pub fn connect(host: Str, port: Int, ms: Int) -> ?TcpWire [net]
     match net.connect_timeout(host, port, ms)
         None    => None
         Some(s) => Some(TcpWire { sock: s })
 
 // Opens the serial device or pty at `path`.
+@tier(app)
 pub fn open_dev(path: Str) -> ?DevWire [fs]
     match fs.open_write(path)
         None     => None
@@ -100,19 +107,23 @@ struct Collector
     id: Int
 
 impl SmpPort[mutate] for Collector
+    @tier(app)
     // cov: skip — the collector only writes; `send` never takes a byte from its port
     fn take_byte(self) -> Int [mutate]
         0 - 1
 
+    @tier(app)
     fn put_byte(self, b: Int) [mutate]
         list.push(wire_out, b)
 
+@tier(app)
 fn next_seq() -> Int [mutate]
     seq = (seq + 1) & 0xFF
     seq
 
 // Sends the request of `n` bytes in `req` and reads its response into `rsp`.
 // Answers true when one arrived.
+@tier(app)
 fn exchange<W: Wire[e]>(w: W, n: Int, ms: Int, tries: Int) -> Bool [e, mutate]
     let want = req[6] as Int
     for _t in 0..tries
@@ -132,12 +143,14 @@ fn exchange<W: Wire[e]>(w: W, n: Int, ms: Int, tries: Int) -> Bool [e, mutate]
                     return true
     false
 
+@tier(app)
 fn check(ok: Bool) -> Int [mutate]
     if not ok
         return 0 - 1
     smpreq.rc_of(var rsp)
 
 // Prints `echo`'s answer.
+@tier(app)
 pub fn echo<W: Wire[e]>(w: W, text: Str, ms: Int, tries: Int) -> Int [io, e, mutate]
     let n = smpreq.echo(var req, next_seq(), 0, text)
     let rc = check(exchange(w, n, ms, tries))
@@ -146,6 +159,7 @@ pub fn echo<W: Wire[e]>(w: W, text: Str, ms: Int, tries: Int) -> Int [io, e, mut
     rc
 
 // Prints the parameters of the server.
+@tier(app)
 pub fn params<W: Wire[e]>(w: W, ms: Int, tries: Int) -> Int [io, e, mutate]
     let n = smpreq.params(var req, next_seq(), 0)
     let rc = check(exchange(w, n, ms, tries))
@@ -154,16 +168,19 @@ pub fn params<W: Wire[e]>(w: W, ms: Int, tries: Int) -> Int [io, e, mutate]
     rc
 
 // Asks the server to reset.
+@tier(app)
 pub fn reset<W: Wire[e]>(w: W, ms: Int, tries: Int) -> Int [e, mutate]
     let n = smpreq.reset(var req, next_seq(), 0)
     check(exchange(w, n, ms, tries))
 
+@tier(app)
 fn flag_text(at: Int, key: Str) -> Str [mutate]
     if smpcbor.bool_or(var rsp, at, key, false)
         return " ${key}"
     ""
 
 // Prints the images in the response in `rsp`.
+@tier(app)
 fn print_images() [io, mutate]
     let f = smpcbor.find(var rsp, SMP_HDR_BYTES, "images")
     if not f.found or f.major != MAJOR_ARRAY
@@ -188,6 +205,7 @@ fn print_images() [io, mutate]
         at = smpcbor.map_end(var rsp, at)
 
 // Prints the image list.
+@tier(app)
 pub fn image_list<W: Wire[e]>(w: W, ms: Int, tries: Int) -> Int [io, e, mutate]
     let n = smpreq.image_list(var req, next_seq(), 0)
     let rc = check(exchange(w, n, ms, tries))
@@ -197,6 +215,7 @@ pub fn image_list<W: Wire[e]>(w: W, ms: Int, tries: Int) -> Int [io, e, mutate]
 
 // Marks the image whose hash is `hash` for a test at the next start, or
 // confirms it (`hash` empty confirms the image that runs).
+@tier(app)
 pub fn image_state<W: Wire[e]>(w: W, hash: Bytes, confirm: Bool, ms: Int,
                                tries: Int) -> Int [io, e, mutate]
     let n = smpreq.image_state(var req, next_seq(), 0, hash, confirm)
@@ -206,12 +225,14 @@ pub fn image_state<W: Wire[e]>(w: W, hash: Bytes, confirm: Bool, ms: Int,
     rc
 
 // Erases the second slot.
+@tier(app)
 pub fn image_erase<W: Wire[e]>(w: W, ms: Int, tries: Int) -> Int [e, mutate]
     let n = smpreq.image_erase(var req, next_seq(), 0)
     check(exchange(w, n, ms, tries))
 
 // The most file bytes a request carries: what the buffer holds after the
 // header and the keys of the largest request.
+@tier(app)
 fn chunk_of(want: Int) -> Int
     let room = req.capacity() - 96
     if want > 0 and want < room
@@ -223,6 +244,7 @@ fn chunk_of(want: Int) -> Int
 // there.  `chunk` is the most bytes of the file in a request, 0 for the most
 // the buffer holds.  Answers 0, the server's code, or -1 when the server
 // stopped answering.
+@tier(app)
 pub fn image_upload<W: Wire[e]>(w: W, file: Bytes, chunk: Int, ms: Int,
                                 tries: Int) -> Int [io, e, mutate]
     let total = bytes.len(file)
@@ -247,6 +269,7 @@ pub fn image_upload<W: Wire[e]>(w: W, file: Bytes, chunk: Int, ms: Int,
     0
 
 // Uploads `file` as the file `name` of the server.
+@tier(app)
 pub fn fs_upload<W: Wire[e]>(w: W, name: Str, file: Bytes, ms: Int,
                              tries: Int) -> Int [io, e, mutate]
     let total = bytes.len(file)
@@ -268,6 +291,7 @@ pub fn fs_upload<W: Wire[e]>(w: W, name: Str, file: Bytes, ms: Int,
 
 // Downloads the file `name` of the server.  Answers the code and, in `got`'s
 // place, writes the bytes to `path`.
+@tier(app)
 pub fn fs_download<W: Wire[e]>(w: W, name: Str, path: Str, ms: Int,
                                tries: Int) -> Int [io, fs, e, mutate]
     var all: [Int] = []

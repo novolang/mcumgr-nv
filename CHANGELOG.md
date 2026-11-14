@@ -5,6 +5,16 @@ All notable changes to mcumgr-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-14
+
+- `smpfrag`: the receiver of a packet carried in pieces with no end mark, as the
+  SMP service of Bluetooth Low Energy carries it.  `rx_byte` puts the bytes of
+  the pieces together in the session's request buffer by the Data Length of the
+  first piece and answers the packet's length when it is whole, or a negative
+  number for eight bytes that are no header and for a packet larger than the
+  buffer; `room` and `next_piece` cut a response by the ATT_MTU.  It builds on
+  the embedded tier and allocates nothing; `tests/frag_tests.nv` has 7 tests.
+
 ## 0.1.0 — 2026-11-14
 
 The first release. It provides the server half of SMP, the Simple
