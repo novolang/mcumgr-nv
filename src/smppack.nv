@@ -1,0 +1,80 @@
+// smppack: the file a client such as nRF Connect Device Manager uploads.
+//
+// Those clients read an MCUboot image header at the start of the file and
+// refuse a file that does not begin with its magic.  A NOVB image begins with
+// its own magic, so the package puts the NOVB image between an MCUboot header
+// and a trailer:
+//
+//   offset  0   the header of 32 bytes: the magic 0x96f3b83d, the load
+//               address, `ih_hdr_size` (32), `ih_protect_tlv_size` (0),
+//               `ih_img_size` (the bytes of the NOVB image), the flags, the
+//               version and a word of padding, all little-endian
+//   offset 32   the NOVB image, byte for byte
+//   after it    the trailer: the TLV area, `image_tlv_info` with the magic
+//               0x6907 and the area's length, then one entry of type 0x10
+//               (SHA-256) holding the NOVB header's hash
+//
+// MCUboot's design page describes the header and the trailer.  The server
+// stages the image alone and reports the NOVB header's hash, which is the
+// hash the trailer carries, so the hash a client reads in the file and the
+// hash the device reports agree.
+
+use std.bytes
+
+// The bytes of the header the package puts before the image.
+pub const PACKAGE_HEADER_BYTES = 32
+
+// The bytes of the trailer.
+pub const PACKAGE_TRAILER_BYTES = 40
+
+// The bytes of the NOVB image `img` at `at`, as a little-endian number of
+// `n` bytes.
+fn le(img: Bytes, at: Int, n: Int) -> Int
+    var v = 0
+    for i in 0..n
+        v = v | ((bytes.byte_at(img, at + i) ?? 0) << (8 * i))
+    v
+
+fn put_le(var out: [Int], v: Int, n: Int)
+    for i in 0..n
+        list.push(out, (v >> (8 * i)) & 0xFF)
+
+// The package of the NOVB image `img`.  An `img` shorter than a NOVB header
+// is wrapped with zero fields.
+pub fn wrap(img: Bytes) -> Bytes
+    var out: [Int] = []
+    put_le(var out, 0x96F3B83D, 4)
+    put_le(var out, 0, 4)
+    put_le(var out, PACKAGE_HEADER_BYTES, 2)
+    put_le(var out, 0, 2)
+    put_le(var out, bytes.len(img), 4)
+    put_le(var out, 0, 4)
+    // The version: major, minor, revision (16 bits), build (32 bits), taken
+    // from the NOVB header (offsets 0x0C and 0x10).
+    put_le(var out, le(img, 0x0C, 1), 1)
+    put_le(var out, le(img, 0x0D, 1), 1)
+    put_le(var out, le(img, 0x0E, 2), 2)
+    put_le(var out, le(img, 0x10, 4), 4)
+    put_le(var out, 0, 4)
+    let head = bytes.from_byte_list(out)
+    var tail: [Int] = []
+    put_le(var tail, 0x6907, 2)
+    put_le(var tail, PACKAGE_TRAILER_BYTES, 2)
+    put_le(var tail, 0x10, 1)
+    put_le(var tail, 0, 1)
+    put_le(var tail, 32, 2)
+    for i in 0..32
+        list.push(tail, bytes.byte_at(img, 0x20 + i) ?? 0)
+    head + img + bytes.from_byte_list(tail)
+
+// Whether `file` begins with the MCUboot magic.
+pub fn is_package(file: Bytes) -> Bool
+    le(file, 0, 4) == 0x96F3B83D
+
+// The NOVB image inside a package, else `file` itself.
+pub fn unwrap(file: Bytes) -> Bytes
+    if not is_package(file)
+        return bytes.clone(file)
+    let size = le(file, 8, 2)
+    let n = le(file, 12, 4)
+    bytes.slice(file, size, size + n)

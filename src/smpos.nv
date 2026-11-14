@@ -1,0 +1,83 @@
+// smpos: the OS group of SMP (group 0), the server's half.
+//
+// Zephyr's SMP group 0 page describes the commands this module answers:
+//
+//   0  echo        write: the text under `d` comes back under `r`
+//   5  reset       write: the device resets after it has answered
+//   6  parameters  read: `buf_size`, the largest packet the server takes,
+//                  and `buf_count`, the number of buffers
+//   8  bootloader  read: the name of the bootloader, and with the query
+//      information `mode` the mode it runs in
+//
+// The commands task statistics, memory pool statistics, date and time,
+// console echo control and OS information answer ENOTSUP.
+//
+// A reset is not done by the request: the request sets `reset_after` in the
+// session, and the program resets after the response is on the wire.  The
+// device implements `OsInfo` for that and for the name of its bootloader.
+
+use mcumgr_nv.CONFIG
+use smphdr
+use smpcbor
+use smprsp
+use smpstate
+
+// The mode of a bootloader that swaps two slots through a scratch area, the
+// nearest value of MCUboot's modes to the one novoboot has: swap using
+// scratch.
+pub const MODE_SWAP_SCRATCH = 1
+
+// What the OS group needs of the device.
+pub trait OsInfo[e]
+    // Resets the device.  Called after the response to a reset request is sent.
+    fn reset(self) [e]
+    // The name of the bootloader the device starts from.
+    fn bootloader(self) -> Str [e]
+
+// The response to an echo request: the text under `d` under `r`.
+fn echo(var s: Smp, h: SmpHdr) -> Int [mutate]
+    let d = smpcbor.find(var s.rx, SMP_HDR_BYTES, "d")
+    if not d.found or d.major != MAJOR_TEXT
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    // The response is the request with its key `d` renamed `r`, so it takes
+    // as many bytes as the request did, and the request fitted the buffer of
+    // the same size.
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+    smpcbor.put_text(var s.tx, "r")
+    smpcbor.put_head(var s.tx, MAJOR_TEXT, d.arg)
+    for i in 0..d.arg
+        let _ = s.tx.push(s.rx[d.at + i])
+    smprsp.finish(var s.tx)
+
+// The response to a parameters request.
+fn params(var s: Smp, h: SmpHdr) -> Int [mutate]
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 2)
+    smpcbor.put_uint(var s.tx, "buf_size", mcumgr_nv.CONFIG.SMP_BUF_BYTES)
+    smpcbor.put_uint(var s.tx, "buf_count", 1)
+    smprsp.finish(var s.tx)
+
+// The response to a bootloader information request.
+fn bootloader<O: OsInfo[e]>(os: O, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let q = smpcbor.find(var s.rx, SMP_HDR_BYTES, "query")
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+    if q.found and q.major == MAJOR_TEXT and q.arg == 4 and (s.rx[q.at] as Int) == 'm'
+        smpcbor.put_uint(var s.tx, "mode", MODE_SWAP_SCRATCH)
+    else
+        smpcbor.put_str(var s.tx, "bootloader", os.bootloader())
+    smprsp.finish(var s.tx)
+
+// The response to a request of the OS group in `s.rx`; the packet's length.
+pub fn handle<O: OsInfo[e]>(os: O, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    if h.id == 0 and h.op == OP_WRITE
+        return echo(var s, h)
+    if h.id == 5 and h.op == OP_WRITE
+        s.reset_after = true
+        return smprsp.error(var s.tx, h, true, EOK)
+    if h.id == 6 and h.op == OP_READ
+        return params(var s, h)
+    if h.id == 8 and h.op == OP_READ
+        return bootloader(os, var s, h)
+    smprsp.error(var s.tx, h, true, ENOTSUP)

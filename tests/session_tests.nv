@@ -1,0 +1,309 @@
+// session_tests: requests framed as lines of text, answered by a session.
+//
+//   novo test tests/session_tests.nv
+//
+// A request is written with smpreq.nv, framed by smpserial.nv into the bytes
+// a serial line carries, and fed to the session a byte at a time, as the
+// device's loop feeds it.  The session writes its response, framed, to a
+// second buffer, which a receiver decodes.  The device is bootram.nv's slots,
+// smpsim.nv's reset and smpram.nv's file.
+
+use std.test
+use std.bytes
+use bootram
+use hostimg
+use smphdr
+use smpcbor
+use smpserial
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpram
+use smpreq
+
+let CHIP  = 0x413
+let BOARD = 0x96A06A37
+let HB    = 256
+
+var s                   = smpstate.session()
+var ram                 = bootram.ram_slots(256, 64)
+var req: SmpBuf         = Vec.new()
+var rsp: SmpBuf         = Vec.new()
+var up: Vec[u8; 4096]   = Vec.new()
+var down: Vec[u8; 4096] = Vec.new()
+var back                = smpserial.rx_new()
+var seq                 = 0
+
+@value
+struct Up
+    id: Int
+
+impl SmpPort[mutate] for Up
+    fn take_byte(self) -> Int [mutate]
+        0 - 1
+
+    fn put_byte(self, b: Int) [mutate]
+        let _ = up.push(b as u8)
+
+@value
+struct Down
+    id: Int
+
+impl SmpPort[mutate] for Down
+    fn take_byte(self) -> Int [mutate]
+        0 - 1
+
+    fn put_byte(self, b: Int) [mutate]
+        let _ = down.push(b as u8)
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(256, 64)
+    smpboot.set_policy(HB, CHIP, BOARD, 0)
+    s = smpstate.session()
+    seq = 0
+    up.clear()
+    down.clear()
+    back = smpserial.rx_new()
+
+fn next_seq() -> Int [mutate]
+    seq = (seq + 1) & 0xFF
+    seq
+
+// Feeds the bytes in `up` to the session; answers how many requests it
+// completed.
+fn feed_up() -> Int [mutate]
+    var done = 0
+    for i in 0..up.len()
+        if smpsess.feed(smpboot.ram_store(ram), smpsim.sim_os(ram), RamFile { id: 0 }, Down { id: 0 }, var s,
+                        up[i] as Int)
+            done = done + 1
+    done
+
+// Reads what the session wrote into `rsp`; answers the length of the last
+// packet, 0 for none.
+fn read_down() -> Int [mutate]
+    var got = 0
+    back = smpserial.rx_new()
+    for i in 0..down.len()
+        let n = smpserial.rx_byte(var back, var rsp, down[i] as Int)
+        if n > 0
+            got = n
+    got
+
+// Sends the request of `n` bytes in `req` and answers the response's length.
+fn roundtrip(n: Int) -> Int [mutate]
+    up.clear()
+    down.clear()
+    smpserial.send(Up { id: 0 }, var req, n)
+    let _ = feed_up()
+    read_down()
+
+fn put_slot(slot: Int, img: Bytes) [mutate]
+    for i in 0..bytes.len(img)
+        bootram.poke(slot, i, bytes.byte_at(img, i) ?? 0xFF)
+
+@test
+fn test_an_echo_is_answered_through_the_framing() [io, mutate]
+    fresh()
+    let n = smpreq.echo(var req, next_seq(), 0, "hello")
+    let m = roundtrip(n)
+    test.assert(m > SMP_HDR_BYTES)
+    let h = smphdr.hdr_read(var rsp)
+    test.assert_eq(h.op, OP_WRITE_RSP)
+    test.assert_eq(h.group, GROUP_OS)
+    test.assert_eq(h.seq, seq)
+    test.assert_eq(smpreq.text_of(var rsp, "r"), "hello")
+    test.assert_eq(smpreq.rc_of(var rsp), 0)
+
+    test.case("a long text comes back whole, in several lines")
+    var long = ""
+    for _i in 0..30
+        long = long + "0123456789"
+    let n2 = smpreq.echo(var req, next_seq(), 0, long)
+    let m2 = roundtrip(n2)
+    test.assert(m2 > 300)
+    test.assert_eq(smpreq.text_of(var rsp, "r"), long)
+
+    test.case("a text that fills the buffer comes back whole")
+    var huge = ""
+    for _i in 0..49
+        huge = huge + "0123456789"
+    huge = huge + "012345"
+    let n3 = smpreq.echo(var req, next_seq(), 0, huge)
+    test.assert_eq(n3, req.capacity() - 2)
+    let m3 = roundtrip(n3)
+    test.assert_eq(m3, n3)
+    test.assert_eq(smpreq.text_of(var rsp, "r"), huge)
+
+@test
+fn test_a_frame_that_fails_its_check_is_dropped_and_the_retry_answers() [io, mutate]
+    fresh()
+    let n = smpreq.echo(var req, next_seq(), 0, "again")
+    up.clear()
+    down.clear()
+    smpserial.send(Up { id: 0 }, var req, n)
+    // One character of the base64 body is another character.
+    var flipped = up[10] as Int
+    if flipped == 'A'
+        flipped = 'B'
+    else
+        flipped = 'A'
+    up[10] = flipped as u8
+    test.assert_eq(feed_up(), 0)
+    test.assert_eq(s.link.bad_checks, 1)
+    test.assert_eq(s.link.dropped, 1)
+    test.assert_eq(read_down(), 0)
+    test.assert_eq(s.requests, 0)
+
+    test.case("the same request sent again is answered")
+    let m = roundtrip(n)
+    test.assert(m > 0)
+    test.assert_eq(smpreq.text_of(var rsp, "r"), "again")
+    test.assert_eq(s.link.packets, 1)
+
+@test
+fn test_text_around_the_lines_is_ignored() [io, mutate]
+    fresh()
+    let n = smpreq.echo(var req, next_seq(), 0, "log")
+    up.clear()
+    smpserial.send(Up { id: 0 }, var req, n)
+    var framed: [Int] = []
+    for i in 0..up.len()
+        list.push(framed, up[i] as Int)
+    up.clear()
+    // Log lines before and after, and a bare newline between.
+    let before = "boot ok\r\n"
+    for i in 0..str.len(before)
+        let _ = up.push(str.byte_at_or(before, i, 0) as u8)
+    for b in framed
+        let _ = up.push(b as u8)
+    let after = "\r\nready\n"
+    for i in 0..str.len(after)
+        let _ = up.push(str.byte_at_or(after, i, 0) as u8)
+    down.clear()
+    test.assert_eq(feed_up(), 1)
+    test.assert(read_down() > 0)
+    test.assert_eq(smpreq.text_of(var rsp, "r"), "log")
+
+@test
+fn test_a_request_without_a_header_gets_no_answer_and_a_bad_one_gets_a_code() [io, mutate]
+    fresh()
+    // The reserved bits are set: no header to answer.
+    let n = smpreq.echo(var req, next_seq(), 0, "x")
+    req[0] = 0xE2 as u8
+    test.assert_eq(roundtrip(n), 0)
+    test.assert_eq(s.errors, 1)
+
+    test.case("a length that is not the packet's is EINVAL, from the top level")
+    let n2 = smpreq.echo(var req, next_seq(), 1, "x")
+    smphdr.hdr_set_len(var req, 3)
+    test.assert(roundtrip(n2) > 0)
+    test.assert_eq(smpreq.rc_of(var rsp), EINVAL)
+    test.assert_eq(smphdr.hdr_read(var rsp).ver, VER_DETAILED)
+    test.assert(smpcbor.find(var rsp, SMP_HDR_BYTES, "rc").found)
+
+    test.case("a body that is not a map is EINVAL")
+    let n3 = smpreq.echo(var req, next_seq(), 0, "x")
+    req[8] = 0x81 as u8
+    test.assert(roundtrip(n3) > 0)
+    test.assert_eq(smpreq.rc_of(var rsp), EINVAL)
+
+    test.case("a group the server does not have is ENOTSUP, whatever the version")
+    let n4 = smpreq.plain(var req, OP_READ, 77, 0, next_seq(), 1)
+    test.assert(roundtrip(n4) > 0)
+    test.assert_eq(smpreq.rc_of(var rsp), ENOTSUP)
+    test.assert(smpcbor.find(var rsp, SMP_HDR_BYTES, "rc").found)
+
+    test.case("a command it does not have is ENOTSUP, in the version's form")
+    let n5 = smpreq.plain(var req, OP_READ, GROUP_OS, 2, next_seq(), 0)
+    test.assert(roundtrip(n5) > 0)
+    test.assert_eq(smpreq.rc_of(var rsp), ENOTSUP)
+    test.assert(smpcbor.find(var rsp, SMP_HDR_BYTES, "rc").found)
+    let n6 = smpreq.plain(var req, OP_READ, GROUP_OS, 2, next_seq(), 1)
+    test.assert(roundtrip(n6) > 0)
+    test.assert_eq(smpreq.rc_of(var rsp), ENOTSUP)
+    test.assert(smpcbor.find(var rsp, SMP_HDR_BYTES, "err").found)
+    test.assert(not smpcbor.find(var rsp, SMP_HDR_BYTES, "rc").found)
+    let err = smpcbor.find(var rsp, SMP_HDR_BYTES, "err")
+    test.assert_eq(smpcbor.uint_or(var rsp, err.head, "group", 0 - 1), GROUP_OS)
+
+@test
+fn test_a_request_with_no_body_is_read_as_an_empty_map() [io, mutate]
+    fresh()
+    put_slot(0, hostimg.image(CHIP, BOARD, HB, 0x01000000, 3, true, bytes.zeros(500)))
+    let n = smpreq.image_list(var req, next_seq(), 0)
+    // The header alone: the length is 0 and the body is dropped.
+    req.clear()
+    smphdr.hdr_put(var req, smphdr.hdr(OP_READ, 0, 0, GROUP_IMAGE, next_seq(), 0))
+    test.assert(roundtrip(SMP_HDR_BYTES) > 0)
+    test.assert_eq(smpcbor.find(var rsp, SMP_HDR_BYTES, "images").arg, 1)
+
+@test
+fn test_the_parameters_name_the_buffer() [io, mutate]
+    fresh()
+    let n = smpreq.params(var req, next_seq(), 0)
+    test.assert(roundtrip(n) > 0)
+    test.assert_eq(smpreq.uint_of(var rsp, "buf_size", 0), req.capacity())
+    test.assert_eq(smpreq.uint_of(var rsp, "buf_count", 0), 1)
+
+@test
+fn test_the_bootloader_information_names_novoboot_and_its_mode() [io, mutate]
+    fresh()
+    let n = smpreq.plain(var req, OP_READ, GROUP_OS, 8, next_seq(), 0)
+    test.assert(roundtrip(n) > 0)
+    test.assert_eq(smpreq.text_of(var rsp, "bootloader"), "novoboot")
+    // The query `mode`.
+    req.clear()
+    smphdr.hdr_put(var req, smphdr.hdr(OP_READ, 0, 0, GROUP_OS, next_seq(), 8))
+    smpcbor.put_head(var req, MAJOR_MAP, 1)
+    smpcbor.put_str(var req, "query", "mode")
+    smphdr.hdr_set_len(var req, req.len() - SMP_HDR_BYTES)
+    test.assert(roundtrip(req.len()) > 0)
+    test.assert_eq(smpreq.uint_of(var rsp, "mode", 0 - 1), 1)
+
+@test
+fn test_a_reset_is_done_after_the_response_is_written() [io, mutate]
+    fresh()
+    let old = hostimg.image(CHIP, BOARD, HB, 0x01000000, 3, true, bytes.zeros(500))
+    let img = hostimg.image(CHIP, BOARD, HB, 0x01010000, 4, true, bytes.zeros(600))
+    put_slot(0, old)
+    put_slot(1, img)
+    for i in 0..4
+        bootram.poke(1, 0xF0 + i, (0x444E4550 >> (8 * i)) & 0xFF)
+    let n = smpreq.reset(var req, next_seq(), 0)
+    // The slots are swapped when the response has been written.
+    test.assert(roundtrip(n) > 0)
+    test.assert_eq(smpreq.rc_of(var rsp), 0)
+    test.assert_eq(smphdr.hdr_read(var rsp).id, 5)
+    test.assert(not s.reset_after)
+    test.assert_eq(bootram.peek(0, 0x0C), 1)
+    test.assert_eq(bootram.peek(1, 0x0C), 1)
+    test.assert_eq(bootram.peek(0, 0x0D), 1)
+    test.assert_eq(bootram.peek(1, 0x0D), 0)
+
+@test
+fn test_an_image_is_updated_over_the_framing() [io, mutate]
+    fresh()
+    let old = hostimg.image(CHIP, BOARD, HB, 0x01000000, 3, true, bytes.zeros(500))
+    var pl: [Int] = []
+    for i in 0..1800
+        list.push(pl, (i * 5 + 1) & 0xFF)
+    let img = hostimg.image(CHIP, BOARD, HB, 0x01010000, 4, true, bytes.from_byte_list(pl))
+    put_slot(0, old)
+    var off = 0
+    var requests = 0
+    for _r in 0..60
+        if off < bytes.len(img)
+            var n = bytes.len(img) - off
+            if n > 300
+                n = 300
+            let m = smpreq.image_upload(var req, next_seq(), 0, img, off, n, bytes.zeros(32), false)
+            test.assert(roundtrip(m) > 0)
+            test.assert_eq(smpreq.rc_of(var rsp), 0)
+            off = smpreq.uint_of(var rsp, "off", off)
+            requests = requests + 1
+    test.assert_eq(off, bytes.len(img))
+    test.assert(smpcbor.bool_or(var rsp, SMP_HDR_BYTES, "match", false))
+    test.assert_eq(requests, 7)
+    test.assert_eq(s.requests, 7)

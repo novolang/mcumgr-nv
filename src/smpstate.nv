@@ -1,0 +1,74 @@
+// smpstate: the session of an SMP server.
+//
+// A device program holds one `Smp` in a module-level `var`, so that it lives
+// in static storage, and every function takes it by address.  It holds the
+// buffer a request is reassembled in, the buffer a response is written to,
+// the receiver of the serial framing and the progress of an image upload.
+// Its size is fixed by the configuration keys `smp_buf_bytes` (twice) and
+// the constants below; smpbudget.nv holds the sum to the total of
+// `novo config explain`.
+//
+// The progress of an upload is the whole of the state an upload needs in
+// RAM.  What has been written is read back from the slot, so a reset loses
+// nothing but the page being gathered.
+
+use smphdr
+use smpserial
+
+// The bytes a page of an upload holds before it is written to the slot.
+pub const PAGE_BYTES = 512
+
+// The bytes of the line buffer of the serial receiver.
+pub const LINE_BYTES_HELD = 128
+
+// The page an upload gathers its bytes in: the header of the image first,
+// then pages of the image.
+pub alias ImgPage = Vec[u8; 512]
+
+// An image upload in progress.  Offsets named `file` count the bytes the
+// client sends; the client's file is either the image or the image inside a
+// package (an MCUboot header before it and a trailer after it), and `skip`
+// is the bytes before the image.  Offsets named `image` count the bytes of
+// the image, header included, and `body` the bytes after its header.
+pub @value
+struct ImgUp
+    // Whether a header was accepted and the slot prepared.
+    live: Bool
+    // The bytes of the client's file, from the `len` of its first request.
+    total: Int
+    // The bytes before the image in the file.
+    skip: Int
+    // The bytes of the image: header and body, 0 until the header is accepted.
+    image_total: Int
+    // The next byte of the file the server expects.
+    next: Int
+    // The offset in the body of the first byte in `page`.
+    body_off: Int
+    // Whether the client asked for an upgrade only.
+    upgrade: Bool
+    // Whether the whole image is written and its hash holds.
+    done: Bool
+    page: Vec[u8; 512]
+
+// An SMP server's session.
+pub @value
+struct Smp
+    rx: SmpBuf
+    tx: SmpBuf
+    link: SerialRx
+    up: ImgUp
+    // Set by a reset request: the program resets after the response is sent.
+    reset_after: Bool
+    // How many requests were answered and how many of them with an error.
+    requests: Int
+    errors: Int
+
+// A session with nothing received and no upload.
+pub fn session() -> Smp
+    Smp { rx: Vec.new(), tx: Vec.new(), link: smpserial.rx_new(), up: idle(), reset_after: false,
+          requests: 0, errors: 0 }
+
+// An upload that has not started.
+pub fn idle() -> ImgUp
+    ImgUp { live: false, total: 0, skip: 0, image_total: 0, next: 0, body_off: 0, upgrade: false,
+            done: false, page: Vec.new() }

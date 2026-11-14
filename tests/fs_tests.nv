@@ -1,0 +1,292 @@
+// fs_tests: the file group of SMP over the RAM file store.
+//
+//   novo test tests/fs_tests.nv
+//
+// The store holds one file of at most 1,024 bytes under a name of at most 64.
+// A download answers at most `chunk_bytes` octets, 256 by default.
+
+use std.test
+use std.bytes
+use bootram
+use smphdr
+use smpcbor
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpfs
+use smpram
+use smpreq
+
+var s   = smpstate.session()
+var ram = bootram.ram_slots(256, 64)
+var seq = 0
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(256, 64)
+    smpboot.set_policy(256, 1, 1, 0)
+    s = smpstate.session()
+    seq = 0
+    let _ = smpram.ram_file()
+
+fn next_seq() -> Int [mutate]
+    seq = (seq + 1) & 0xFF
+    seq
+
+fn call(n: Int) -> Int [mutate]
+    smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), RamFile { id: 0 }, var s, n)
+
+fn none(n: Int) -> Int [mutate]
+    smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), NoFiles { id: 0 }, var s, n)
+
+fn data(n: Int, salt: Int) -> Bytes
+    var out: [Int] = []
+    for i in 0..n
+        list.push(out, (i * 3 + salt) & 0xFF)
+    bytes.from_byte_list(out)
+
+// Sends `file` as `name`, `chunk` bytes at a time, the way a client does.
+fn upload(name: Str, file: Bytes, chunk: Int) -> Int [mutate]
+    var off = 0
+    var rc = 0
+    for _r in 0..200
+        if off < bytes.len(file) or off == 0 and bytes.len(file) == 0
+            var n = bytes.len(file) - off
+            if n > chunk
+                n = chunk
+            let m = smpreq.fs_upload(var s.rx, next_seq(), 0, name, file, off, n)
+            let t = call(m)
+            rc = smpreq.rc_of(var s.tx)
+            if rc != 0
+                return rc
+            off = smpreq.uint_of(var s.tx, "off", off)
+            if bytes.len(file) == 0
+                return rc
+    rc
+
+@test
+fn test_a_file_is_uploaded_and_downloaded_in_pieces() [io, mutate]
+    fresh()
+    let file = data(700, 5)
+    test.assert_eq(upload("/etc/config", file, 150), 0)
+
+    test.case("the status gives the length")
+    let n = smpreq.fs_status(var s.rx, next_seq(), 0, "/etc/config")
+    let t = call(n)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 700)
+
+    test.case("a download is as many pieces as chunk_bytes asks for")
+    var off = 0
+    var pieces = 0
+    var same = true
+    for _r in 0..20
+        if off < 700
+            let m = smpreq.fs_download(var s.rx, next_seq(), 0, "/etc/config", off)
+            let t2 = call(m)
+            test.assert_eq(smpreq.rc_of(var s.tx), 0)
+            test.assert_eq(smpreq.uint_of(var s.tx, "len", 0), 700)
+            test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), off)
+            let d = smpcbor.find(var s.tx, SMP_HDR_BYTES, "data")
+            test.assert_eq(d.major, MAJOR_BYTES)
+            for i in 0..d.arg
+                if (s.tx[d.at + i] as Int) != (bytes.byte_at(file, off + i) ?? 0 - 1)
+                    same = false
+            off = off + d.arg
+            pieces = pieces + 1
+    test.assert(same)
+    test.assert_eq(off, 700)
+    test.assert_eq(pieces, 3)
+
+    test.case("a download at the end answers an empty piece")
+    let e = smpreq.fs_download(var s.rx, next_seq(), 0, "/etc/config", 700)
+    let t3 = call(e)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert_eq(smpcbor.find(var s.tx, SMP_HDR_BYTES, "data").arg, 0)
+
+    test.case("a download past the end is refused")
+    let p = smpreq.fs_download(var s.rx, next_seq(), 0, "/etc/config", 701)
+    let t4 = call(p)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+@test
+fn test_a_file_that_is_not_there_or_not_whole_is_not_found() [io, mutate]
+    fresh()
+    let m = smpreq.fs_download(var s.rx, next_seq(), 0, "/missing", 0)
+    let t = call(m)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    let n = smpreq.fs_status(var s.rx, next_seq(), 0, "/missing")
+    let t2 = call(n)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+
+    test.case("a file half sent is not a file yet")
+    let file = data(500, 1)
+    let a = smpreq.fs_upload(var s.rx, next_seq(), 0, "/half", file, 0, 200)
+    let t3 = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let b = smpreq.fs_status(var s.rx, next_seq(), 0, "/half")
+    let t4 = call(b)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+
+    test.case("another name is not the held file")
+    let rest = smpreq.fs_upload(var s.rx, next_seq(), 0, "/other", file, 200, 300)
+    let t5 = call(rest)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    let rest2 = smpreq.fs_upload(var s.rx, next_seq(), 0, "/half", file, 100, 300)
+    let t6 = call(rest2)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    let rest3 = smpreq.fs_upload(var s.rx, next_seq(), 0, "/half", file, 200, 300)
+    let t7 = call(rest3)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let c = smpreq.fs_status(var s.rx, next_seq(), 0, "/half")
+    let t8 = call(c)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 500)
+
+    test.case("a name of the same length that differs in one byte is another file")
+    let same = smpreq.fs_upload(var s.rx, next_seq(), 0, "/halg", file, 500, 0)
+    let t10 = call(same)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+    test.case("a piece longer than what the file has left is refused")
+    let o1 = smpreq.fs_upload(var s.rx, next_seq(), 0, "/over", data(100, 1), 0, 60)
+    let t11 = call(o1)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let o2 = smpreq.fs_upload(var s.rx, next_seq(), 0, "/over", data(200, 1), 60, 140)
+    let t12 = call(o2)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    fresh()
+    let h2 = smpreq.fs_upload(var s.rx, next_seq(), 0, "/half", file, 0, 200)
+    let t13 = call(h2)
+
+    test.case("more bytes than the file's length are refused, and so is a piece after the last")
+    let rest4 = smpreq.fs_upload(var s.rx, next_seq(), 0, "/half", file, 200, 300)
+    let t14 = call(rest4)
+    let over = smpreq.fs_upload(var s.rx, next_seq(), 0, "/half", file, 500, 10)
+    let t9 = call(over)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+@test
+fn test_a_file_larger_than_the_store_is_refused_and_the_held_file_stays() [io, mutate]
+    fresh()
+    let file = data(300, 9)
+    test.assert_eq(upload("/keep", file, 100), 0)
+    let big = data(1025, 2)
+    let m = smpreq.fs_upload(var s.rx, next_seq(), 0, "/big", big, 0, 100)
+    let t = call(m)
+    test.assert_eq(smpreq.rc_of(var s.tx), EMSGSIZE)
+    let st = smpreq.fs_status(var s.rx, next_seq(), 0, "/keep")
+    let t2 = call(st)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 300)
+
+    test.case("a file of exactly the store's size fits")
+    test.assert_eq(upload("/full", data(1024, 4), 200), 0)
+
+    test.case("a name of 65 bytes is too long")
+    var long = ""
+    for _i in 0..65
+        long = long + "n"
+    let l = smpreq.fs_upload(var s.rx, next_seq(), 0, long, file, 0, 100)
+    let t3 = call(l)
+    test.assert_eq(smpreq.rc_of(var s.tx), EMSGSIZE)
+
+    test.case("an empty file is a file")
+    test.assert_eq(upload("/empty", data(0, 0), 100), 0)
+    let q = smpreq.fs_status(var s.rx, next_seq(), 0, "/empty")
+    let t4 = call(q)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 0)
+
+@test
+fn test_a_request_missing_its_keys_is_refused() [io, mutate]
+    fresh()
+    // A download with no name, an upload with no data and one with no length.
+    let a = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 0, next_seq(), 0)
+    let t = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    let b = smpreq.plain(var s.rx, OP_WRITE, GROUP_FS, 0, next_seq(), 0)
+    let t2 = call(b)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    let c = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 1, next_seq(), 0)
+    let t3 = call(c)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    s.rx.clear()
+    smphdr.hdr_put(var s.rx, smphdr.hdr(OP_WRITE, 0, 0, GROUP_FS, next_seq(), 0))
+    smpcbor.put_head(var s.rx, MAJOR_MAP, 3)
+    smpcbor.put_str(var s.rx, "name", "/x")
+    smpcbor.put_uint(var s.rx, "off", 0)
+    smpcbor.put_text(var s.rx, "data")
+    smpcbor.put_head(var s.rx, MAJOR_BYTES, 1)
+    let _ = s.rx.push(7 as u8)
+    smphdr.hdr_set_len(var s.rx, s.rx.len() - SMP_HDR_BYTES)
+    let t4 = call(s.rx.len())
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+@test
+fn test_close_is_answered_and_the_other_commands_are_not_supported() [io, mutate]
+    fresh()
+    let a = smpreq.plain(var s.rx, OP_WRITE, GROUP_FS, 4, next_seq(), 0)
+    let t = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let b = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 2, next_seq(), 1)
+    let t2 = call(b)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
+    let c = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 3, next_seq(), 0)
+    let t3 = call(c)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
+
+@test
+fn test_a_device_without_files_serves_none() [io, mutate]
+    fresh()
+    let a = smpreq.fs_download(var s.rx, next_seq(), 0, "/x", 0)
+    let t = none(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    let b = smpreq.fs_upload(var s.rx, next_seq(), 0, "/x", data(10, 1), 0, 10)
+    let t2 = none(b)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
+    let c = smpreq.fs_status(var s.rx, next_seq(), 0, "/x")
+    let t3 = none(c)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    // Reading a file that was never there through the store itself.
+    let st = NoFiles { id: 0 }
+    var out: SmpBuf = Vec.new()
+    test.assert_eq(st.file_read(var s.rx, Span { at: 0, n: 0 }, 0, 0, var out), ENOENT)
+
+@test
+fn test_the_store_refuses_a_read_outside_the_file() [io, mutate]
+    fresh()
+    test.assert_eq(upload("/r", data(10, 1), 10), 0)
+    s.rx.clear()
+    smpcbor.put_text(var s.rx, "/r")
+    var out: SmpBuf = Vec.new()
+    let st = RamFile { id: 0 }
+    let nm = Span { at: 1, n: 2 }
+    test.assert_eq(st.file_read(var s.rx, nm, 8, 5, var out), EINVAL)
+    test.assert_eq(st.file_read(var s.rx, nm, 0 - 1, 5, var out), EINVAL)
+    test.assert_eq(st.file_read(var s.rx, nm, 0, 10, var out), 0)
+    test.assert_eq(out.len(), 10)
+    test.assert_eq(st.file_len(var s.rx, nm), 10)
+    test.assert_eq(st.file_read(var s.rx, Span { at: 1, n: 1 }, 0, 1, var out), ENOENT)
+
+// A store whose file has a length and cannot be read: a flash that fails.
+@value
+struct Faulty
+    id: Int
+
+impl FileStore[mutate] for Faulty
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [mutate]
+        100
+
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [mutate]
+        EUNKNOWN
+
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [mutate]
+        EUNKNOWN
+
+@test
+fn test_a_store_that_fails_is_the_code_it_answers() [io, mutate]
+    fresh()
+    let a = smpreq.fs_download(var s.rx, next_seq(), 0, "/x", 0)
+    let t = smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), Faulty { id: 0 }, var s, a)
+    test.assert_eq(smpreq.rc_of(var s.tx), EUNKNOWN)
+    let b = smpreq.fs_upload(var s.rx, next_seq(), 0, "/x", data(10, 1), 0, 10)
+    let t2 = smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), Faulty { id: 0 }, var s, b)
+    test.assert_eq(smpreq.rc_of(var s.tx), EUNKNOWN)

@@ -1,0 +1,85 @@
+// stm32f407_device: an SMP server on the STM32F407G-DISC1, writing the
+// bootloader's slot B.
+//
+//   novo build --target=stm32f407g-disc1 --role=application examples/stm32f407_device.nv
+//   novo flash --target=stm32f407g-disc1 stm32f407_device.elf
+//
+// The board has a [flash] table, so `--role=application` links the program
+// into slot A after the image header and writes `stm32f407_device.img`; the
+// bootloader of orbit/novoboot starts it.  An update arrives as a NOVB image
+// built for this board, or as the package around one (smppack.nv), is
+// written into slot B (128 KB sectors, one image of up to 256 KB less its
+// header), and is marked pending by `image test`.  The next reset runs the
+// bootloader's rule 2: the slots are swapped and the new image starts on
+// trial under the watchdog.  This program feeds the watchdog for as long as
+// it runs and leaves the confirmation to the client, `image confirm`; an
+// image that is reset before it is confirmed is reverted.
+//
+// Erasing a 128 KB sector takes about a second, so the response to the first
+// upload request is late and a client's timeout has to exceed it.
+//
+// The wire is the board's console, `hal.uart`: the debug probe's RTT channel
+// 0 on a board with a probe.  The text of the framing (smpserial.nv) shares
+// it with the log lines, which the framing's readers ignore.
+
+use bootdev
+use smpserial
+use smpstate
+use smpsess
+use smpos
+use smpfs
+use smpboot
+
+var sess = smpstate.session()
+
+// The board's console as a port.
+@value
+struct Console
+    id: Int
+
+impl SmpPort[hw] for Console
+    @tier(embedded)
+    fn take_byte(self) -> Int [hw]
+        hal.uart.try_read_byte()
+
+    @tier(embedded)
+    fn put_byte(self, b: Int) [hw]
+        hal.uart.write_byte(b)
+
+// The OS group on a Cortex-M: a reset request resets the core.
+@value
+struct BoardOs
+    id: Int
+
+impl OsInfo[hw] for BoardOs
+    @tier(embedded)
+    fn reset(self) [hw]
+        hw.dsb()
+        hw.mmio_write(0xE000ED0C, 32, 0x05FA0004)
+        while true
+            hw.dsb()
+
+    @tier(embedded)
+    fn bootloader(self) -> Str [hw]
+        "novoboot"
+
+// The steady state: bytes in from the console, answers out, the watchdog fed.
+@no_alloc
+@tier(embedded)
+fn serve(img: BoardStore, port: Console) [hw, mutate]
+    while true
+        hal.watchdog.feed()
+        let b = port.take_byte()
+        if b >= 0
+            let _ = smpsess.feed(img, BoardOs { id: 0 }, NoFiles { id: 0 }, port, var sess, b)
+
+@tier(embedded)
+fn main() [hw, mutate]
+    bsp.board.init()
+    smpboot.set_policy(bsp.board.flash_header_bytes(), bsp.board.flash_chip_id(),
+                       bsp.board.flash_board_id(), bsp.board.flash_signing_required())
+    let slots = bootdev.slots(bsp.board.flash_slot_a_start(), bsp.board.flash_slot_a_bytes(),
+                              bsp.board.flash_slot_b_start(), bsp.board.flash_slot_b_bytes())
+    let img = BoardStore { dev: slots }
+    hal.uart.write("mcumgr-nv: ready\n")
+    serve(img, Console { id: 0 })

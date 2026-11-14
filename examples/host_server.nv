@@ -1,0 +1,202 @@
+// host_server: an SMP server on a TCP port, over slots in RAM.
+//
+//   novo build examples/host_server.nv -o host_server
+//   host_server --slot-a running.img [--port 4000] [--state slots.bin] [--verbose]
+//   socat -d -d pty,raw,echo=0,link=/tmp/smp-pty TCP:127.0.0.1:4000
+//   mcumgr --conntype serial --connstring dev=/tmp/smp-pty,baud=115200,mtu=512 image list
+//
+// The server is the device half of this package run on a host: the console
+// framing of smpserial.nv on a TCP stream, the three groups, the image
+// store over novoboot's slot writer on `bootram` slots, and a reset that
+// does what the bootloader does with the two slots (smpsim.nv).  `socat`
+// makes a pty of the stream, which a serial client opens as a device.
+//
+//   --slot-a IMAGE   a NOVB image placed in slot A as a probe would place it.
+//                    Its header gives the header size, the chip and the board
+//                    an upload must match.
+//   --state FILE     the slots are saved to FILE after every request and read
+//                    from it at start, so that a server that was stopped
+//                    carries on with the slots it had.
+//   --port N         the port to listen on; 0 takes a free one.  The server
+//                    prints `listening PORT`.
+//   --cut K          the power is cut at the K-th program or erase of flash
+//                    since the server started: that operation does not
+//                    complete, the slots are saved and the server ends with
+//                    no answer.  With `--tear B` the cut operation lands its
+//                    first B bytes (a program) or half its unit (an erase).
+//   --garble N       one character of the response to the N-th request is
+//                    changed, so that the check of its frame fails.
+//   --verbose        one line for each request.
+
+use std.bytes
+use std.fs
+use std.net
+use std.process
+use bootram
+use bootslot
+use smpserial
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpram
+use smpreq
+
+// The bytes the session wrote since the last send.
+var out: Vec[u8; 4096] = Vec.new()
+
+@value
+struct Line
+    id: Int
+
+impl SmpPort[mutate] for Line
+    fn take_byte(self) -> Int [mutate]
+        0 - 1
+
+    fn put_byte(self, b: Int) [mutate]
+        let _ = out.push(b as u8)
+
+var sess = smpstate.session()
+var ram  = bootram.ram_slots(256, 64)
+
+fn flag(args: [Str], name: Str, fallback: Str) -> Str
+    for i in 0..args.len()
+        if args[i] == name and i + 1 < args.len()
+            return args[i + 1]
+    fallback
+
+fn has_flag(args: [Str], name: Str) -> Bool
+    for a in args
+        if a == name
+            return true
+    false
+
+fn le(b: Bytes, at: Int, n: Int) -> Int
+    var v = 0
+    for i in 0..n
+        v = v | ((bytes.byte_at(b, at + i) ?? 0) << (8 * i))
+    v
+
+// Slot A takes the image the way a probe writes it, and the policy is the
+// image's own header size, chip and board.
+fn place(img: Bytes) [mutate]
+    for i in 0..bytes.len(img)
+        bootram.poke(bootslot.SLOT_A, i, bytes.byte_at(img, i) ?? 0xFF)
+    smpboot.set_policy(le(img, 0x06, 2), le(img, 0x14, 4), le(img, 0x18, 4), 0)
+
+fn save(path: Str) -> Bool [fs, mutate]
+    var all: [Int] = []
+    for i in 0..ram.bytes
+        list.push(all, bootram.peek(SLOT_A, i))
+    for i in 0..ram.bytes
+        list.push(all, bootram.peek(SLOT_B, i))
+    match fs.open_write(path + ".tmp")
+        None     => false
+        Some(fd) =>
+            let failed = fs.write_at(fd, 0, all)
+            fs.close(fd)
+            match failed
+                Some(_) => false
+                None    => fs.rename(path + ".tmp", path)
+
+fn load(path: Str) -> Bool [fs, mutate]
+    match fs.read_bytes(path)
+        None    => false
+        Some(b) =>
+            if bytes.len(b) != 2 * ram.bytes
+                return false
+            for i in 0..ram.bytes
+                bootram.poke(SLOT_A, i, bytes.byte_at(b, i) ?? 0xFF)
+                bootram.poke(SLOT_B, i, bytes.byte_at(b, ram.bytes + i) ?? 0xFF)
+            true
+
+// Changes one character of the base64 body of the first line in `out`.
+fn garble_out() [mutate]
+    if out.len() > 6
+        if out[5] == ('A' as u8)
+            out[5] = 'B' as u8
+        else
+            out[5] = 'A' as u8
+
+fn send_out(c: Sock) -> Bool [net, mutate]
+    if out.len() == 0
+        return true
+    var all: [Int] = []
+    for i in 0..out.len()
+        list.push(all, out[i] as Int)
+    out.clear()
+    net.send_bytes(c, bytes.from_byte_list(all))
+
+// One line about the request that was just answered.
+fn log_request() [io, mutate]
+    let group = sess.rx[4] as Int * 256 + sess.rx[5] as Int
+    var line = "request ${sess.requests}: group ${group} command ${sess.rx[7] as Int}"
+    let off = smpreq.uint_of(var sess.tx, "off", 0 - 1)
+    if off >= 0
+        line = line + " off ${off}"
+    let rc = smpreq.rc_of(var sess.tx)
+    if rc != 0
+        line = line + " rc ${rc}"
+    println(line)
+
+// Serves one connection until the peer closes it.
+fn serve(c: Sock, state: Str, verbose: Bool, garble: Int) [io, fs, net, mutate]
+    var going = true
+    while going
+        match net.recv_bytes(c, 512)
+            None        =>
+                going = false
+            Some(chunk) =>
+                for i in 0..bytes.len(chunk)
+                    let done = smpsess.feed(smpboot.ram_store(ram), smpsim.sim_os(ram), RamFile { id: 0 },
+                                            Line { id: 0 }, var sess, bytes.byte_at(chunk, i) ?? 0)
+                    if done
+                        if verbose
+                            log_request()
+                        if state != ""
+                            let _ = save(state)
+                        if bootram.is_off()
+                            println("power cut after ${bootram.ops()} operations")
+                            process.exit(0)
+                        if garble == sess.requests
+                            garble_out()
+                if not send_out(c)
+                    going = false
+
+fn main() [io, fs, net, mutate]
+    let args = env.user_args()
+    let port = str.to_int(flag(args, "--port", "4000")) ?? 4000
+    let state = flag(args, "--state", "")
+    let verbose = has_flag(args, "--verbose")
+    let cut = str.to_int(flag(args, "--cut", "0")) ?? 0
+    let tear = str.to_int(flag(args, "--tear", "-1")) ?? 0 - 1
+    let garble = str.to_int(flag(args, "--garble", "0")) ?? 0
+    ram = bootram.ram_slots(256, 64)
+    sess = smpstate.session()
+    smpboot.set_policy(256, 0, 0, 0)
+    let a = flag(args, "--slot-a", "")
+    if a != ""
+        match fs.read_bytes(a)
+            None      =>
+                eprintln("host_server: cannot read ${a}")
+                process.exit(2)
+            Some(img) =>
+                place(img)
+    if state != "" and fs.exists(state)
+        if not load(state)
+            eprintln("host_server: ${state} is not the slots of this server")
+            process.exit(2)
+    if cut > 0
+        bootram.schedule_cut(cut, tear)
+    match net.listen_on("127.0.0.1", port)
+        None         =>
+            eprintln("host_server: cannot listen on port ${port}")
+            process.exit(2)
+        Some(server) =>
+            println("listening ${net.local_port(server)}")
+            while not process.shutdown_requested()
+                match net.accept(server)
+                    None         => ()
+                    Some((c, _)) =>
+                        serve(c, state, verbose, garble)
+                        net.close(c)

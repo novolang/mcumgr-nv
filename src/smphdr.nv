@@ -1,0 +1,151 @@
+// smphdr: the header of an SMP packet and the vocabulary around it.
+//
+// SMP, the Simple Management Protocol of MCUmgr, carries a request or a
+// response as an 8-byte header followed by a CBOR body.  Zephyr's SMP
+// protocol page draws the header in this order, and a field wider than one
+// byte is big-endian:
+//
+//   byte 0     reserved (3 bits, zero), version (2 bits), operation (3 bits)
+//   byte 1     flags, none defined
+//   bytes 2-3  length of the body
+//   bytes 4-5  group
+//   byte 6     sequence number, repeated by the response
+//   byte 7     command, within the group
+//
+// Version 0 is the legacy protocol and version 1 the one whose group errors
+// are an `err` map holding the group and the code.  A server answers in the
+// version its request used.
+//
+// A packet is held in an `SmpBuf`, a fixed-capacity buffer whose size is the
+// configuration key `smp_buf_bytes`.  Nothing here allocates.
+
+use mcumgr_nv.CONFIG
+
+// The buffer a request is reassembled in and a response is written to.
+pub alias SmpBuf = Vec[u8; mcumgr_nv.CONFIG.SMP_BUF_BYTES]
+
+// The size of the header.
+pub const SMP_HDR_BYTES = 8
+
+// The operation of a read request.
+pub const OP_READ = 0
+// The operation of the response to a read request.
+pub const OP_READ_RSP = 1
+// The operation of a write request.
+pub const OP_WRITE = 2
+// The operation of the response to a write request.
+pub const OP_WRITE_RSP = 3
+
+// The OS group.
+pub const GROUP_OS = 0
+// The image group.
+pub const GROUP_IMAGE = 1
+// The statistics group.
+pub const GROUP_STATS = 2
+// The settings group.
+pub const GROUP_SETTINGS = 3
+// The log group.
+pub const GROUP_LOG = 4
+// The crash group.
+pub const GROUP_CRASH = 5
+// The split image group.
+pub const GROUP_SPLIT = 6
+// The run group.
+pub const GROUP_RUN = 7
+// The file group.
+pub const GROUP_FS = 8
+// The shell group.
+pub const GROUP_SHELL = 9
+
+// The version of the legacy protocol: an error is a top-level `rc`.
+pub const VER_LEGACY = 0
+// The version whose error of a group is the map `err` with the group and `rc`.
+pub const VER_DETAILED = 1
+
+// Success.
+pub const EOK = 0
+// An error that has no code of its own.
+pub const EUNKNOWN = 1
+// There is no memory for the request.
+pub const ENOMEM = 2
+// The request is invalid.
+pub const EINVAL = 3
+// The request timed out.
+pub const ETIMEOUT = 4
+// What the request names does not exist.
+pub const ENOENT = 5
+// The device is in a state that does not allow the request.
+pub const EBADSTATE = 6
+// The request or the response is too large.
+pub const EMSGSIZE = 7
+// The server does not have the command.
+pub const ENOTSUP = 8
+// What the request refers to is corrupt.
+pub const ECORRUPT = 9
+// The server is busy.
+pub const EBUSY = 10
+// The request is not allowed, for example an unsigned image where signing is required.
+pub const EACCESSDENIED = 11
+
+// A run of bytes inside a buffer: where it starts and how long it is.
+pub @value
+struct Span
+    at: Int
+    n: Int
+
+// A header read from a packet.  `ok` is false when the packet is shorter
+// than a header, when the reserved bits are not zero or when the version is
+// one this protocol does not define.
+pub @value
+struct SmpHdr
+    ok: Bool
+    op: Int
+    ver: Int
+    flags: Int
+    len: Int
+    group: Int
+    seq: Int
+    id: Int
+
+// A header with the fields given and `ok` set.
+pub @tier(embedded)
+fn hdr(op: Int, ver: Int, len: Int, group: Int, seq: Int, id: Int) -> SmpHdr
+    SmpHdr { ok: true, op: op, ver: ver, flags: 0, len: len, group: group, seq: seq, id: id }
+
+// The header at the start of `b`.
+pub @tier(embedded)
+fn hdr_read(var b: SmpBuf) -> SmpHdr
+    if b.len() < SMP_HDR_BYTES
+        return SmpHdr { ok: false, op: 0, ver: 0, flags: 0, len: 0, group: 0, seq: 0, id: 0 }
+    let b0 = b[0] as Int
+    let res = b0 >> 5
+    let ver = (b0 >> 3) & 3
+    SmpHdr { ok: res == 0 and ver <= VER_DETAILED, op: b0 & 7, ver: ver, flags: b[1] as Int,
+             len: (b[2] as Int << 8) | b[3] as Int, group: (b[4] as Int << 8) | b[5] as Int,
+             seq: b[6] as Int, id: b[7] as Int }
+
+// Appends the 8 bytes of `h` to `b`.
+pub @tier(embedded)
+fn hdr_put(var b: SmpBuf, h: SmpHdr)
+    let _ = b.push((((h.ver & 3) << 3) | (h.op & 7)) as u8)
+    let _ = b.push((h.flags & 0xFF) as u8)
+    let _ = b.push(((h.len >> 8) & 0xFF) as u8)
+    let _ = b.push((h.len & 0xFF) as u8)
+    let _ = b.push(((h.group >> 8) & 0xFF) as u8)
+    let _ = b.push((h.group & 0xFF) as u8)
+    let _ = b.push((h.seq & 0xFF) as u8)
+    let _ = b.push((h.id & 0xFF) as u8)
+
+// Sets the body length of the header at the start of `b`.
+pub @tier(embedded)
+fn hdr_set_len(var b: SmpBuf, n: Int)
+    b[2] = ((n >> 8) & 0xFF) as u8
+    b[3] = (n & 0xFF) as u8
+
+// The operation that answers `op`: a read is answered by a read response and
+// a write by a write response.
+pub @tier(embedded)
+fn rsp_op(op: Int) -> Int
+    if op == OP_READ
+        return OP_READ_RSP
+    OP_WRITE_RSP

@@ -1,0 +1,391 @@
+// edge_tests: the lines and requests a server has to survive.
+//
+//   novo test tests/edge_tests.nv
+//
+// Lines that are not base64, lines of the wrong length, packets longer than
+// they say or than the buffer, and requests whose keys are missing, the wrong
+// type or inconsistent.  Each must be dropped or refused, counted, and
+// followed by a packet that is answered.
+
+use std.test
+use std.bytes
+use bootram
+use hostimg
+use smphdr
+use smpcbor
+use smpserial
+use smprsp
+use smpimg
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpram
+use smpreq
+use smppack
+use smpbudget
+
+let CHIP  = 0x413
+let BOARD = 0x96A06A37
+let HB    = 256
+
+var s           = smpstate.session()
+var ram         = bootram.ram_slots(256, 64)
+var seq         = 0
+var rx          = smpserial.rx_new()
+var pkt: SmpBuf = Vec.new()
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(256, 64)
+    smpboot.set_policy(HB, CHIP, BOARD, 0)
+    s = smpstate.session()
+    seq = 0
+    rx = smpserial.rx_new()
+    pkt.clear()
+
+fn next_seq() -> Int [mutate]
+    seq = (seq + 1) & 0xFF
+    seq
+
+fn call(n: Int) -> Int [mutate]
+    smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), RamFile { id: 0 }, var s, n)
+
+fn payload(n: Int, salt: Int) -> Bytes
+    var out: [Int] = []
+    for i in 0..n
+        list.push(out, (i * 13 + salt) & 0xFF)
+    bytes.from_byte_list(out)
+
+fn image(version: Int, n: Int, salt: Int) -> Bytes
+    hostimg.image(CHIP, BOARD, HB, version, salt, true, payload(n, salt))
+
+// ── The framing ─────────────────────────────────────────────────────────
+
+// The base64 of `bs`, with padding.
+fn b64(bs: [Int]) -> Str
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var out = ""
+    var i = 0
+    for _g in 0..bs.len() / 3 + 1
+        if i < bs.len()
+            let b0 = bs[i]
+            var b1 = 0
+            var b2 = 0
+            if i + 1 < bs.len()
+                b1 = bs[i + 1]
+            if i + 2 < bs.len()
+                b2 = bs[i + 2]
+            out = out + str.slice(alphabet, b0 >> 2, (b0 >> 2) + 1)
+            out = out + str.slice(alphabet, ((b0 & 3) << 4) | (b1 >> 4), (((b0 & 3) << 4) | (b1 >> 4)) + 1)
+            if i + 1 < bs.len()
+                out = out + str.slice(alphabet, ((b1 & 15) << 2) | (b2 >> 6), (((b1 & 15) << 2) | (b2 >> 6)) + 1)
+            else
+                out = out + "="
+            if i + 2 < bs.len()
+                out = out + str.slice(alphabet, b2 & 63, (b2 & 63) + 1)
+            else
+                out = out + "="
+            i = i + 3
+    out
+
+// Feeds the text to the receiver; answers the length of the last packet it
+// completed.
+fn feed_text(t: Str) -> Int [mutate]
+    var got = 0
+    for i in 0..str.len(t)
+        let n = smpserial.rx_byte(var rx, var pkt, str.byte_at_or(t, i, 0))
+        if n > 0
+            got = n
+    got
+
+// A packet of `n` bytes that carries a header and passes the check, as
+// the stream a line carries: the length, the packet, the check.
+fn stream(n: Int, announce: Int) -> [Int]
+    var bs: [Int] = []
+    list.push(bs, (announce >> 8) & 0xFF)
+    list.push(bs, announce & 0xFF)
+    var c = smpserial.crc16_start()
+    for i in 0..n
+        let v = (i * 5 + 1) & 0xFF
+        list.push(bs, v)
+        c = smpserial.crc16_step(c, v)
+    list.push(bs, (c >> 8) & 0xFF)
+    list.push(bs, c & 0xFF)
+    bs
+
+fn initial(bs: [Int]) -> Str
+    "\x06\x09" + b64(bs) + "\n"
+
+@test
+fn test_lines_that_are_not_base64_are_dropped() [io, mutate]
+    fresh()
+    // A character outside the alphabet.
+    test.assert_eq(feed_text("\x06\x09AA!A\n"), 0)
+    test.assert_eq(rx.dropped, 1)
+    // A length that is not a multiple of four, and an empty line.
+    test.assert_eq(feed_text("\x06\x09AAA\n"), 0)
+    test.assert_eq(rx.dropped, 2)
+    test.assert_eq(feed_text("\x06\x09\n"), 0)
+    test.assert_eq(rx.dropped, 3)
+    // Padding in the middle of a line, and padding of one character then a letter.
+    test.assert_eq(feed_text("\x06\x09AA==AAAA\n"), 0)
+    test.assert_eq(rx.dropped, 4)
+    test.assert_eq(feed_text("\x06\x09AAA=AAAA\n"), 0)
+    test.assert_eq(rx.dropped, 5)
+    test.assert_eq(feed_text("\x06\x09AA=A\n"), 0)
+    test.assert_eq(rx.dropped, 6)
+
+    test.case("a good packet after them is taken")
+    test.assert_eq(feed_text(initial(stream(12, 14))), 12)
+    test.assert_eq(rx.packets, 1)
+
+@test
+fn test_a_line_that_continues_nothing_is_ignored() [io, mutate]
+    fresh()
+    test.assert_eq(feed_text("\x04\x14AAAA\n"), 0)
+    test.assert_eq(rx.dropped, 0)
+    // A prefix that is not either, a bare newline, and a lone first byte.
+    test.assert_eq(feed_text("\x06\x07AAAA\n\n\x04\n\x06\n"), 0)
+    test.assert_eq(rx.dropped, 0)
+
+@test
+fn test_a_packet_longer_than_it_says_or_than_the_buffer_is_dropped() [io, mutate]
+    fresh()
+    // Announces 12 bytes and carries 14.
+    test.assert_eq(feed_text(initial(stream(14, 12))), 0)
+    test.assert_eq(rx.dropped, 1)
+    // Announces fewer bytes than a header and its check.
+    test.assert_eq(feed_text(initial(stream(5, 7))), 0)
+    test.assert_eq(rx.dropped, 2)
+
+    test.case("a packet that does not fit the buffer is dropped when the buffer is full")
+    var long: [Int] = []
+    list.push(long, 0x03)
+    list.push(long, 0x20)
+    for i in 0..90
+        list.push(long, i)
+    test.assert_eq(feed_text(initial(long)), 0)
+    // Seven more lines of 93 bytes take the packet past 512 bytes.
+    var line: [Int] = []
+    for i in 0..93
+        list.push(line, i)
+    for _k in 0..6
+        test.assert_eq(feed_text("\x04\x14" + b64(line) + "\n"), 0)
+    test.assert(rx.dropped >= 3)
+
+    test.case("a line longer than the receiver holds is dropped")
+    var wide = "\x06\x09"
+    for _k in 0..130
+        wide = wide + "A"
+    test.assert_eq(feed_text(wide + "\n"), 0)
+
+@test
+fn test_a_new_packet_replaces_one_that_never_ended() [io, mutate]
+    fresh()
+    var half: [Int] = []
+    list.push(half, 0x00)
+    list.push(half, 0x64)
+    for i in 0..10
+        list.push(half, i)
+    test.assert_eq(feed_text(initial(half)), 0)
+    let before = rx.dropped
+    test.assert_eq(feed_text(initial(stream(12, 14))), 12)
+    test.assert_eq(rx.dropped, before + 1)
+    test.assert_eq(rx.packets, 1)
+
+    test.case("a prefix inside a line starts a line")
+    test.assert_eq(feed_text("\x06\x09AAAA\x06\x09" + b64(stream(12, 14)) + "\n"), 12)
+    test.assert_eq(feed_text("\x06\x09AAAA\x04\x14AAAA\n"), 0)
+
+    test.case("a packet that ends exactly when announced is taken, and the next line is not part of it")
+    test.assert_eq(feed_text(initial(stream(12, 14))), 12)
+    test.assert_eq(feed_text("\x04\x14AAAA\n"), 0)
+
+// ── The image group ─────────────────────────────────────────────────────
+
+fn rc() -> Int [mutate]
+    smpreq.rc_of(var s.tx)
+
+// A state write whose `hash` is the unsigned integer 7.
+fn state_with_uint() -> Int [mutate]
+    s.rx.clear()
+    smphdr.hdr_put(var s.rx, smphdr.hdr(OP_WRITE, 0, 0, GROUP_IMAGE, next_seq(), 0))
+    smpcbor.put_head(var s.rx, MAJOR_MAP, 1)
+    smpcbor.put_uint(var s.rx, "hash", 7)
+    smphdr.hdr_set_len(var s.rx, s.rx.len() - SMP_HDR_BYTES)
+    call(s.rx.len())
+
+// An upload request built by hand: the keys in `off`, `len` and the bytes.
+fn raw_upload(off: Int, total: Int, file: Bytes, n: Int) -> Int [mutate]
+    s.rx.clear()
+    smphdr.hdr_put(var s.rx, smphdr.hdr(OP_WRITE, 0, 0, GROUP_IMAGE, next_seq(), 1))
+    var pairs = 2
+    if total >= 0
+        pairs = 3
+    smpcbor.put_head(var s.rx, MAJOR_MAP, pairs)
+    smpcbor.put_uint(var s.rx, "off", off)
+    if total >= 0
+        smpcbor.put_uint(var s.rx, "len", total)
+    smpcbor.put_text(var s.rx, "data")
+    smpcbor.put_head(var s.rx, MAJOR_BYTES, n)
+    for i in 0..n
+        let _ = s.rx.push((bytes.byte_at(file, i) ?? 0) as u8)
+    smphdr.hdr_set_len(var s.rx, s.rx.len() - SMP_HDR_BYTES)
+    call(s.rx.len())
+
+@test
+fn test_requests_with_wrong_or_missing_keys_are_refused() [io, mutate]
+    fresh()
+    let t = state_with_uint()
+    test.assert_eq(rc(), EINVAL)
+
+    test.case("an upload without its offset, without its data, without its length")
+    let a = smpreq.plain(var s.rx, OP_WRITE, GROUP_IMAGE, 1, next_seq(), 0)
+    let t1 = call(a)
+    test.assert_eq(rc(), EINVAL)
+    let img = image(0x01020003, 900, 1)
+    let t2 = raw_upload(0, 0 - 1, img, 100)
+    test.assert_eq(rc(), EINVAL)
+    let t3 = raw_upload(0, 0, img, 100)
+    test.assert_eq(rc(), EINVAL)
+    s.rx.clear()
+    smphdr.hdr_put(var s.rx, smphdr.hdr(OP_WRITE, 0, 0, GROUP_IMAGE, next_seq(), 1))
+    smpcbor.put_head(var s.rx, MAJOR_MAP, 1)
+    smpcbor.put_uint(var s.rx, "off", 0)
+    smphdr.hdr_set_len(var s.rx, s.rx.len() - SMP_HDR_BYTES)
+    let t4 = call(s.rx.len())
+    test.assert_eq(rc(), EINVAL)
+
+    test.case("a piece that runs past the file's length, and a piece with no first request before it")
+    let t5 = raw_upload(0, 150, img, 100)
+    test.assert_eq(rc(), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 100)
+    let t6 = raw_upload(40, 150, img, 100)
+    test.assert_eq(rc(), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 100)
+    let t6b = raw_upload(100, 150, img, 100)
+    test.assert_eq(rc(), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 100)
+
+    test.case("an erase of a slot that is not the second, a command the group lacks")
+    s.rx.clear()
+    smphdr.hdr_put(var s.rx, smphdr.hdr(OP_WRITE, 0, 0, GROUP_IMAGE, next_seq(), 5))
+    smpcbor.put_head(var s.rx, MAJOR_MAP, 1)
+    smpcbor.put_uint(var s.rx, "slot", 0)
+    smphdr.hdr_set_len(var s.rx, s.rx.len() - SMP_HDR_BYTES)
+    let t7 = call(s.rx.len())
+    test.assert_eq(rc(), EINVAL)
+    let b = smpreq.plain(var s.rx, OP_READ, GROUP_IMAGE, 3, next_seq(), 0)
+    let t8 = call(b)
+    test.assert_eq(rc(), ENOTSUP)
+    let c = smpreq.plain(var s.rx, OP_READ, GROUP_IMAGE, 1, next_seq(), 0)
+    let t9 = call(c)
+    test.assert_eq(rc(), ENOTSUP)
+
+    test.case("an echo without its text")
+    let e = smpreq.plain(var s.rx, OP_WRITE, GROUP_OS, 0, next_seq(), 0)
+    let t10 = call(e)
+    test.assert_eq(rc(), EINVAL)
+
+@test
+fn test_a_package_that_is_cut_or_lies_is_refused() [io, mutate]
+    fresh()
+    let img = image(0x01020003, 900, 1)
+    let pkg = smppack.wrap(img)
+    // The first piece holds only 20 bytes of the 32-byte header.
+    let t = raw_upload(0, bytes.len(pkg), pkg, 20)
+    test.assert_eq(rc(), EINVAL)
+    // The header's size field is 9.
+    var bad: [Int] = []
+    for i in 0..bytes.len(pkg)
+        var v = bytes.byte_at(pkg, i) ?? 0
+        if i == 8
+            v = 9
+        list.push(bad, v)
+    let t2 = raw_upload(0, bytes.len(pkg), bytes.from_byte_list(bad), 100)
+    test.assert_eq(rc(), EINVAL)
+
+    test.case("a file shorter than the package it begins")
+    let t3 = raw_upload(0, 300, pkg, 300)
+    test.assert_eq(rc(), EINVAL)
+    // The upload starts again from the first piece.
+    let t4 = raw_upload(0, bytes.len(pkg), pkg, 300)
+    test.assert_eq(rc(), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 300)
+
+@test
+fn test_an_image_that_ends_on_a_page_is_written_whole() [io, mutate]
+    fresh()
+    let img = image(0x01020003, 1024, 2)
+    var off = 0
+    for _r in 0..20
+        if off < bytes.len(img)
+            var n = bytes.len(img) - off
+            if n > 256
+                n = 256
+            let m = smpreq.image_upload(var s.rx, next_seq(), 0, img, off, n, bytes.zeros(32), false)
+            let t = call(m)
+            test.assert_eq(rc(), 0)
+            off = smpreq.uint_of(var s.tx, "off", off)
+    test.assert(smpcbor.bool_or(var s.tx, SMP_HDR_BYTES, "match", false))
+    test.assert_eq(bootram.peek(1, 1023 + HB), bytes.byte_at(img, 1023 + HB) ?? 0 - 1)
+
+    test.case("the largest first piece resumes the staged image from the pages that were written")
+    fresh()
+    let img2 = image(0x01020003, 2000, 3)
+    var o = 0
+    for _r in 0..3
+        if o < 1000
+            let m = smpreq.image_upload(var s.rx, next_seq(), 0, img2, o, 300, bytes.zeros(32), false)
+            let t = call(m)
+            o = smpreq.uint_of(var s.tx, "off", o)
+    s = smpstate.session()
+    let m2 = smpreq.image_upload(var s.rx, next_seq(), 0, img2, 0, 400, bytes.zeros(32), false)
+    let t2 = call(m2)
+    test.assert_eq(rc(), 0)
+    test.assert(smpreq.uint_of(var s.tx, "off", 0 - 1) > 0)
+
+    test.case("an upgrade of a newer image is taken")
+    fresh()
+    for i in 0..bytes.len(img2)
+        bootram.poke(0, i, bytes.byte_at(image(0x01000000, 800, 5), i) ?? 0xFF)
+    let m3 = smpreq.image_upload(var s.rx, next_seq(), 0, img2, 0, 300, bytes.zeros(32), true)
+    let t3 = call(m3)
+    test.assert_eq(rc(), 0)
+
+@test
+fn test_the_values_the_parts_start_from() [io, mutate]
+    fresh()
+    // An error response is a header and a map with one pair, in the form of the version.
+    let n = smprsp.error(var pkt, smphdr.hdr(OP_WRITE, VER_LEGACY, 0, GROUP_OS, 4, 0), false, EBUSY)
+    test.assert_eq(n, SMP_HDR_BYTES + 1 + 3 + 1)
+    test.assert_eq(smpreq.rc_of(var pkt), EBUSY)
+    let ok = smprsp.error(var pkt, smphdr.hdr(OP_READ, VER_DETAILED, 0, GROUP_FS, 4, 0), true, EOK)
+    test.assert_eq(ok, SMP_HDR_BYTES + 1)
+    test.assert_eq(smphdr.hdr_read(var pkt).op, OP_READ_RSP)
+    // The idle upload and the missing image.
+    let up = smpstate.idle()
+    test.assert_eq(up.next, 0)
+    test.assert_eq(up.page.len(), 0)
+    test.assert_eq(smpimg.no_image().valid, false)
+    test.assert_eq(smpboot.policy().header_bytes, HB)
+    test.assert_eq(smpboot.policy_header_bytes(), HB)
+
+@test
+fn test_the_storage_the_schema_counts_is_the_storage_the_session_takes() [io, mutate]
+    test.assert_eq(smpbudget.session_bytes(), 1664)
+    test.assert_eq(smpbudget.total_bytes(), 1664 + 1024)
+
+// ── A restart that finds the image on trial ─────────────────────────────
+
+@test
+fn test_an_image_written_pending_straight_into_slot_a_starts_on_trial() [io, mutate]
+    fresh()
+    let img = image(0x01020003, 900, 1)
+    for i in 0..bytes.len(img)
+        bootram.poke(0, i, bytes.byte_at(img, i) ?? 0xFF)
+    for i in 0..4
+        bootram.poke(0, 0xF0 + i, (0x444E4550 >> (8 * i)) & 0xFF)
+    test.assert_eq(smpsim.restart(ram), 1)
+    test.assert_eq(bootram.peek(0, 0xF4), 0x54)
+    test.assert_eq(smpsim.restart(ram), 0)

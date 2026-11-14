@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to mcumgr-nv are recorded here. The format is
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
+with the pre-1.0 rule that a breaking change bumps the MINOR number.
+
+## 0.1.0 — 2026-11-14
+
+The first release. It provides the server half of SMP, the Simple
+Management Protocol of MCUmgr, for a device with no heap allocator, and a
+host client.
+
+- `smphdr`, `smpcbor`, `smprsp`: the 8-byte header in versions 0 and 1, the
+  error codes, flat CBOR maps read and written over cbor-nv's `cborhead`, and
+  the `rc` and `err` forms of an error response.
+- `smpimg`, `smpos`, `smpfs`: the image group (state read and write, upload
+  with resume by offset, erase, slot information), the OS group (echo,
+  reset, parameters, bootloader information; task and memory pool statistics
+  answer ENOTSUP) and the file group (download, upload, status, close), each
+  as a trait a device implements and the code that answers a request with a
+  response.
+- `smpserial`: the console framing, with the CRC-16 of polynomial 0x1021 and
+  initial value 0 written in the package, because crc-nv has the initial
+  value 0xFFFF only.
+- `smpboot`: the image store over novoboot's slot writer. It reads both slots'
+  NOVB headers as MCUboot's flags, and accepts a bare NOVB image or the
+  package of `smppack` around one.
+- `smpram`, `smpsim`: a file store that keeps one file in RAM, and the
+  bootloader's start-up on RAM slots, for a host server.
+- `smpreq`, `smpclient`, `smpcli`, `smppack` and the `mcumgr-nv` command: the
+  host client over a TCP socket or a serial device, and `pack` and `unpack`.
+- `examples/host_server.nv`, which serves the protocol on a TCP port for
+  the `mcumgr` client of Apache Mynewt, and the device programs
+  `examples/nrf52832_device.nv` and `examples/stm32f407_device.nv`.
+- Configuration keys `smp_buf_bytes`, `chunk_bytes` and `max_file_bytes`;
+  `smpbudget` adds up the RAM they cost.
+
+Measured on the `mcumgr` client of Apache Mynewt (module version
+`v0.0.0-20221004073047-5c56bd24066c`) against `examples/host_server.nv` over a
+pty: `echo`, `image list`, `image upload -e`, `image test`, `reset`,
+`image confirm`, `image erase`, `fs upload` and `fs download` complete.
+Line coverage of `src/` is 100 %.

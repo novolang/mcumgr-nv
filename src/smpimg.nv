@@ -1,0 +1,436 @@
+// smpimg: the image group of SMP (group 1), the server's half.
+//
+// Zephyr's SMP group 1 page describes the commands this module answers:
+//
+//   0  state       read: the images the device holds; write: mark one for
+//                  test on the next start, or confirm one
+//   1  upload      write: the next piece of an image, at an offset
+//   5  erase       write: erase the second slot
+//   6  slot info   read: the slots and their sizes
+//
+// The commands corelist, coreload and the file command of the group answer
+// ENOTSUP.
+//
+// The device is an `ImageStore`, which says what the group needs of a pair
+// of slots: the first slot holds the image that runs and the second the one
+// that an upload stages and a test or a confirm marks.  `smpboot.nv` is an
+// `ImageStore` over the novoboot slot writer.
+//
+// The client's file is either the image itself or a package: a 32-byte
+// MCUboot image header that starts with the magic 0x96f3b83d (read
+// little-endian from the bytes 3d b8 f3 96), the image, and a trailer.  The
+// header's `ih_hdr_size` gives the bytes before the image and the server
+// stages the image alone, and ignores the trailer.  The hash that `state`
+// reports is the image header's SHA-256, whichever file arrived.
+//
+// An upload goes to the second slot a page at a time.  The first request,
+// at offset 0, carries the length of the file.  The server answers every
+// request with the offset it expects next, and a request at any other offset
+// is answered with that offset and changes nothing, which is how a client
+// that lost a response, or a client that began again after the device
+// reset, finds where to continue.  A first request whose header equals the
+// header already staged in the second slot does not erase it: the server
+// answers with the offset of the first page that was not written.
+
+use bytes32
+use smphdr
+use smpcbor
+use smprsp
+use smpstate
+
+// What the group reports about one slot, in MCUboot's terms.  `valid` is a
+// header that passed its checks; the slot is listed only then.
+pub @value
+struct ImgInfo
+    valid: Bool
+    version: Int
+    hash: B32
+    pending: Bool
+    confirmed: Bool
+    permanent: Bool
+    active: Bool
+
+// An image of no slot.
+pub fn no_image() -> ImgInfo
+    ImgInfo { valid: false, version: 0, hash: bytes32.b32_zero(), pending: false, confirmed: false,
+              permanent: false, active: false }
+
+// A pair of slots a firmware update goes through.  Every answer that is a
+// code is 0 for success or one of the codes of `smphdr`.
+pub trait ImageStore[e]
+    // What slot 0, the image that runs, or slot 1, the staged one, holds.
+    fn info(self, slot: Int) -> ImgInfo [e]
+    // The bytes of a slot, 0 for none.
+    fn slot_bytes(self, slot: Int) -> Int [e]
+    // The bytes of the header at the start of an image.
+    fn header_bytes(self) -> Int [e]
+    // Checks the header in `head` before anything is erased: EINVAL for a
+    // header that is not one of the device's, ENOMEM for an image larger than
+    // the slot, EACCESSDENIED for an unsigned image where signing is required.
+    fn accept(self, var head: ImgPage) -> Int [e]
+    // The version of the header `accept` took, as `ImgInfo.version` gives it.
+    fn held_version(self) -> Int [e]
+    // The bytes after the header of the image the header `accept` took names.
+    fn held_bytes(self) -> Int [e]
+    // Prepares slot 1 for the accepted image and writes its header.  EBADSTATE
+    // when slot 1 holds the image the device could go back to.
+    fn begin(self) -> Int [e]
+    // The bytes after the header of the image in slot 1, 0 when none.
+    fn body_bytes(self) -> Int [e]
+    // Whether the `n` bytes of `buf` from `from` are the first `n` bytes of
+    // the header staged in slot 1, the three state words not compared.
+    fn holds(self, var buf: SmpBuf, from: Int, n: Int) -> Bool [e]
+    // Where an upload of the staged image resumes, as a count of bytes after
+    // the header, or -1 when slot 1 holds no staged image that is not marked.
+    fn resume_at(self) -> Int [e]
+    // Writes `page` at `off` bytes after the header of the staged image.
+    fn program(self, off: Int, var page: ImgPage) -> Int [e]
+    // Checks the staged image against the hash in its header.  ECORRUPT when
+    // it does not, and the staged header is then erased.
+    fn finish(self) -> Int [e]
+    // Marks slot 1 to run once on the next start.  ENOENT when slot 1 holds
+    // no image, EBADSTATE when its trial already failed.
+    fn test(self) -> Int [e]
+    // Makes the image that runs permanent, or with `staged` marks slot 1 to
+    // run on the next start and to stay.
+    fn confirm(self, staged: Bool) -> Int [e]
+    // Erases slot 1.  EBADSTATE when it holds what the device could go back to.
+    fn erase(self) -> Int [e]
+
+// ── Writing the answers ─────────────────────────────────────────────────
+
+// How many decimal digits `v`, not negative, has.
+fn digits(v: Int) -> Int
+    var n = 1
+    var r = v / 10
+    for _k in 0..18
+        if r > 0
+            n = n + 1
+            r = r / 10
+    n
+
+// Appends the decimal digits of `v`, not negative.
+fn put_dec(var t: SmpBuf, v: Int)
+    var p = 1
+    for _k in 0..digits(v) - 1
+        p = p * 10
+    var r = v
+    for _k in 0..digits(v)
+        let _ = t.push(('0' + r / p) as u8)
+        r = r % p
+        p = p / 10
+
+// Appends the key and the version `v` (major << 24 | minor << 16 | patch) as
+// the text "major.minor.patch".
+fn put_version(var t: SmpBuf, key: Str, v: Int)
+    let major = (v >> 24) & 0xFF
+    let minor = (v >> 16) & 0xFF
+    let patch = v & 0xFFFF
+    smpcbor.put_text(var t, key)
+    smpcbor.put_head(var t, MAJOR_TEXT, digits(major) + digits(minor) + digits(patch) + 2)
+    put_dec(var t, major)
+    let _ = t.push('.' as u8)
+    put_dec(var t, minor)
+    let _ = t.push('.' as u8)
+    put_dec(var t, patch)
+
+// Appends the key and the 32 bytes of `h` as a byte string.
+fn put_hash(var t: SmpBuf, key: Str, h: B32)
+    smpcbor.put_text(var t, key)
+    smpcbor.put_head(var t, MAJOR_BYTES, 32)
+    for k in 0..32
+        let _ = t.push(h.at(k) as u8)
+
+// The number of true flags among the five an entry may carry.
+fn flags_set(i: ImgInfo) -> Int
+    var n = 0
+    if i.valid
+        n = n + 1
+    if i.pending
+        n = n + 1
+    if i.confirmed
+        n = n + 1
+    if i.active
+        n = n + 1
+    if i.permanent
+        n = n + 1
+    n
+
+// Appends one entry of the image list.  A flag that is false is left out.
+fn put_entry(var t: SmpBuf, slot: Int, i: ImgInfo)
+    smpcbor.put_head(var t, MAJOR_MAP, 4 + flags_set(i))
+    smpcbor.put_uint(var t, "image", 0)
+    smpcbor.put_uint(var t, "slot", slot)
+    put_version(var t, "version", i.version)
+    put_hash(var t, "hash", i.hash)
+    if i.valid
+        smpcbor.put_bool(var t, "bootable", true)
+    if i.pending
+        smpcbor.put_bool(var t, "pending", true)
+    if i.confirmed
+        smpcbor.put_bool(var t, "confirmed", true)
+    if i.active
+        smpcbor.put_bool(var t, "active", true)
+    if i.permanent
+        smpcbor.put_bool(var t, "permanent", true)
+
+// The response to a state read: the images that are valid.
+fn state_read<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let a = img.info(0)
+    let b = img.info(1)
+    var n = 0
+    if a.valid
+        n = n + 1
+    if b.valid
+        n = n + 1
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+    smpcbor.put_text(var s.tx, "images")
+    smpcbor.put_head(var s.tx, MAJOR_ARRAY, n)
+    if a.valid
+        put_entry(var s.tx, 0, a)
+    if b.valid
+        put_entry(var s.tx, 1, b)
+    smprsp.finish(var s.tx)
+
+// Whether the 32 bytes of the request at `at` are the hash of `i`.
+fn same_hash(var rx: SmpBuf, at: Int, i: ImgInfo) -> Bool
+    for k in 0..32
+        if (rx[at + k] as Int) != i.hash.at(k)
+            return false
+    true
+
+// The response to a state write.
+fn state_write<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let confirm = smpcbor.bool_or(var s.rx, SMP_HDR_BYTES, "confirm", false)
+    let hf = smpcbor.find(var s.rx, SMP_HDR_BYTES, "hash")
+    // The client of Apache Mynewt writes a missing hash as null, and an empty
+    // byte string is the same: neither names an image.
+    let named = hf.found and hf.major == MAJOR_BYTES and hf.arg > 0
+    if hf.found and hf.major != MAJOR_SIMPLE and hf.major != MAJOR_BYTES
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    if named and hf.arg != 32
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    var rc = EOK
+    if named
+        let a = img.info(0)
+        let b = img.info(1)
+        let is_a = a.valid and same_hash(var s.rx, hf.at, a)
+        let is_b = b.valid and same_hash(var s.rx, hf.at, b)
+        if not is_a and not is_b
+            return smprsp.error(var s.tx, h, true, ENOENT)
+        if confirm
+            rc = img.confirm(not is_a)
+        else if not is_a
+            rc = img.test()
+    else if confirm
+        rc = img.confirm(false)
+    else
+        rc = EINVAL
+    if rc != EOK
+        return smprsp.error(var s.tx, h, true, rc)
+    state_read(img, var s, h)
+
+// ── Upload ──────────────────────────────────────────────────────────────
+
+// The magic of an MCUboot image header, 0x96f3b83d, read little-endian.
+pub const MCUBOOT_MAGIC = 0x96F3B83D
+
+// The bytes of an MCUboot image header.
+pub const MCUBOOT_HDR_BYTES = 32
+
+// The 16-bit little-endian field at `at` of the request.
+fn le16(var rx: SmpBuf, at: Int) -> Int
+    rx[at] as Int | (rx[at + 1] as Int << 8)
+
+// The 32-bit little-endian field at `at` of the request.
+fn le32(var rx: SmpBuf, at: Int) -> Int
+    le16(var rx, at) | (le16(var rx, at + 2) << 16)
+
+// The bytes before the image in the file whose first piece is at `at` in the
+// request: 0 for a bare image, the header size of a package, -1 for a package
+// header that is not whole in the piece.
+fn package_skip(var rx: SmpBuf, at: Int, n: Int) -> Int
+    if n < 4 or le32(var rx, at) != MCUBOOT_MAGIC
+        return 0
+    if n < MCUBOOT_HDR_BYTES
+        return 0 - 1
+    let size = le16(var rx, at + 8)
+    if size < MCUBOOT_HDR_BYTES or size > 256 or n < size
+        return 0 - 1
+    size
+
+// Ends the upload in progress, keeping the file's length for the answers.
+fn abort_upload(var s: Smp)
+    s.up = smpstate.idle()
+
+// The header is whole in the page: checks it, stages it and learns the size
+// of the image.  Answers a code.
+fn open_image<S: ImageStore[e]>(img: S, var s: Smp) -> Int [mutate, e]
+    let hb = img.header_bytes()
+    var rc = img.accept(var s.up.page)
+    s.up.page.clear()
+    if rc != EOK
+        return rc
+    if s.up.upgrade and img.held_version() <= img.info(0).version
+        return EINVAL
+    // The file must hold the whole image, before anything is erased.
+    if s.up.skip + hb + img.held_bytes() > s.up.total
+        return EINVAL
+    rc = img.begin()
+    if rc != EOK
+        return rc
+    s.up.image_total = hb + img.body_bytes()
+    s.up.body_off = 0
+    s.up.live = true
+    EOK
+
+// Writes the page and clears it.
+fn flush_page<S: ImageStore[e]>(img: S, var s: Smp) -> Int [mutate, e]
+    if s.up.page.len() == 0
+        return EOK
+    let rc = img.program(s.up.body_off, var s.up.page)
+    s.up.body_off = s.up.body_off + s.up.page.len()
+    s.up.page.clear()
+    rc
+
+// Takes the byte `b`, which is byte `st` of the image.
+fn take<S: ImageStore[e]>(img: S, var s: Smp, hb: Int, st: Int, b: Int) -> Int [mutate, e]
+    let _ = s.up.page.push(b as u8)
+    if st < hb
+        if st == hb - 1
+            return open_image(img, var s)
+        return EOK
+    var rc = EOK
+    if s.up.page.len() == PAGE_BYTES
+        rc = flush_page(img, var s)
+    if rc == EOK and st == s.up.image_total - 1
+        rc = flush_page(img, var s)
+        if rc == EOK
+            rc = img.finish()
+        if rc == EOK
+            s.up.done = true
+    rc
+
+// Takes the `n` bytes at `at` of the request as the file bytes from
+// `s.up.next` on.
+fn ingest<S: ImageStore[e]>(img: S, var s: Smp, at: Int, n: Int) -> Int [mutate, e]
+    let hb = img.header_bytes()
+    for i in 0..n
+        let st = s.up.next - s.up.skip
+        s.up.next = s.up.next + 1
+        if st >= 0 and (s.up.image_total == 0 or st < s.up.image_total)
+            let rc = take(img, var s, hb, st, s.rx[at + i] as Int)
+            if rc != EOK
+                return rc
+    EOK
+
+// The answer to an upload request: the offset the server expects next, and
+// `match` once the whole image is written and its hash holds.
+fn upload_answer(var s: Smp, h: SmpHdr) -> Int
+    smprsp.begin(var s.tx, h)
+    if s.up.done
+        smpcbor.put_head(var s.tx, MAJOR_MAP, 2)
+        smpcbor.put_uint(var s.tx, "off", s.up.next)
+        smpcbor.put_bool(var s.tx, "match", true)
+    else
+        smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+        smpcbor.put_uint(var s.tx, "off", s.up.next)
+    smprsp.finish(var s.tx)
+
+// A first request: learns the file, and either carries on with the image
+// staged in slot 1 or begins a new upload.  Answers true when the request is
+// answered by the offset to resume from, with nothing taken.
+fn first_request<S: ImageStore[e]>(img: S, var s: Smp, data: Found, total: Int) -> Bool [mutate, e]
+    let hb = img.header_bytes()
+    let skip = package_skip(var s.rx, data.at, data.arg)
+    let upgrade = smpcbor.bool_or(var s.rx, SMP_HDR_BYTES, "upgrade", false)
+    abort_upload(var s)
+    s.up.total = total
+    s.up.upgrade = upgrade
+    if skip < 0
+        s.up.skip = 0 - 1
+        return false
+    s.up.skip = skip
+    let avail = data.arg - skip
+    let at = img.resume_at()
+    if avail > 0 and at >= 0
+        var n = avail
+        if n > hb
+            n = hb
+        if img.holds(var s.rx, data.at + skip, n)
+            s.up.image_total = hb + img.body_bytes()
+            s.up.body_off = at
+            s.up.live = true
+            s.up.next = skip + hb + at
+            return true
+    false
+
+// The response to an upload request.
+fn upload<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let off = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "off", 0 - 1)
+    let data = smpcbor.find(var s.rx, SMP_HDR_BYTES, "data")
+    if off < 0 or not data.found or data.major != MAJOR_BYTES
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    if off == 0
+        let total = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "len", 0 - 1)
+        if total < 1
+            return smprsp.error(var s.tx, h, true, EINVAL)
+        let resumed = first_request(img, var s, data, total)
+        if s.up.skip < 0
+            abort_upload(var s)
+            return smprsp.error(var s.tx, h, true, EINVAL)
+        if resumed
+            return upload_answer(var s, h)
+    else if off != s.up.next or s.up.total == 0
+        return upload_answer(var s, h)
+    if s.up.next + data.arg > s.up.total
+        return upload_answer(var s, h)
+    let rc = ingest(img, var s, data.at, data.arg)
+    if rc != EOK
+        abort_upload(var s)
+        return smprsp.error(var s.tx, h, true, rc)
+    upload_answer(var s, h)
+
+// ── Erase and slot info ─────────────────────────────────────────────────
+
+fn erase<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let slot = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "slot", 1)
+    if slot != 1
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    let rc = img.erase()
+    abort_upload(var s)
+    smprsp.error(var s.tx, h, true, rc)
+
+fn slot_info<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+    smpcbor.put_text(var s.tx, "images")
+    smpcbor.put_head(var s.tx, MAJOR_ARRAY, 1)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 3)
+    smpcbor.put_uint(var s.tx, "image", 0)
+    smpcbor.put_uint(var s.tx, "max_image_size", img.slot_bytes(1) - img.header_bytes())
+    smpcbor.put_text(var s.tx, "slots")
+    smpcbor.put_head(var s.tx, MAJOR_ARRAY, 2)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 2)
+    smpcbor.put_uint(var s.tx, "slot", 0)
+    smpcbor.put_uint(var s.tx, "size", img.slot_bytes(0))
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 2)
+    smpcbor.put_uint(var s.tx, "slot", 1)
+    smpcbor.put_uint(var s.tx, "size", img.slot_bytes(1))
+    smprsp.finish(var s.tx)
+
+// The response to a request of the image group in `s.rx`; the packet's
+// length.
+pub fn handle<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    if h.id == 0 and h.op == OP_READ
+        return state_read(img, var s, h)
+    if h.id == 0 and h.op == OP_WRITE
+        return state_write(img, var s, h)
+    if h.id == 1 and h.op == OP_WRITE
+        return upload(img, var s, h)
+    if h.id == 5 and h.op == OP_WRITE
+        return erase(img, var s, h)
+    if h.id == 6 and h.op == OP_READ
+        return slot_info(img, var s, h)
+    smprsp.error(var s.tx, h, true, ENOTSUP)

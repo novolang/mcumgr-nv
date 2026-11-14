@@ -1,0 +1,99 @@
+// serial_tests: the console framing of SMP over a serial line.
+//
+//   novo test tests/serial_tests.nv
+//
+// The vectors are the CRC-16 of the catalogue of parametrised CRC
+// algorithms (CRC-16/XMODEM, check value 0x31C3 over "123456789") and
+// frames written by hand from the description of the transport.
+
+use std.test
+use smphdr
+use smpserial
+
+// A port that collects what is written to it and gives back what was put
+// in `inbox`.
+var wire: Vec[u8; 1024] = Vec.new()
+
+@value
+struct Loop
+    id: Int
+
+impl SmpPort[mutate] for Loop
+    @tier(embedded)
+    fn take_byte(self) -> Int [mutate]
+        0 - 1
+
+    @tier(embedded)
+    fn put_byte(self, b: Int) [mutate]
+        let _ = wire.push(b as u8)
+
+var pkt: SmpBuf = Vec.new()
+var rx          = smpserial.rx_new()
+
+fn load(n: Int) [mutate]
+    pkt.clear()
+    for i in 0..n
+        let _ = pkt.push(((i * 7 + 3) & 0xFF) as u8)
+
+// Feeds the bytes written so far to the receiver, answers the length of the
+// last packet it completed.
+fn replay() -> Int [mutate]
+    var got = 0
+    for i in 0..wire.len()
+        let n = smpserial.rx_byte(var rx, var pkt, wire[i] as Int)
+        if n > 0
+            got = n
+    got
+
+@test
+fn test_the_check_is_crc16_xmodem() [io, mutate]
+    var c = smpserial.crc16_start()
+    let digits = "123456789"
+    for i in 0..9
+        c = smpserial.crc16_step(c, str.byte_at_or(digits, i, 0))
+    test.assert_eq(c, 0x31C3)
+
+    test.case("the check of a packet and its check bytes is zero")
+    load(20)
+    let crc = smpserial.crc16_of(var pkt, 20)
+    let _ = pkt.push(((crc >> 8) & 0xFF) as u8)
+    let _ = pkt.push((crc & 0xFF) as u8)
+    test.assert_eq(smpserial.crc16_of(var pkt, 22), 0)
+
+@test
+fn test_a_short_packet_is_one_line() [io, mutate]
+    wire.clear()
+    load(12)
+    smpserial.send(Loop { id: 0 }, var pkt, 12)
+    // 2 + 12 + 2 bytes are 16 bytes: 24 characters, with the prefix and the newline 27.
+    test.assert_eq(wire.len(), 27)
+    test.assert_eq(wire[0] as Int, 6)
+    test.assert_eq(wire[1] as Int, 9)
+    test.assert_eq(wire[26] as Int, 10)
+    rx = smpserial.rx_new()
+    test.assert_eq(replay(), 12)
+    test.assert_eq(pkt.len(), 12)
+    test.assert_eq(pkt[5] as Int, (5 * 7 + 3) & 0xFF)
+
+@test
+fn test_a_long_packet_is_split_in_lines_of_93_bytes() [io, mutate]
+    wire.clear()
+    load(200)
+    smpserial.send(Loop { id: 0 }, var pkt, 200)
+    // 204 bytes in lines of at most 93: 93, 93, 18.  Each is padded on its own.
+    var lines = 0
+    var starts = 0
+    for i in 0..wire.len()
+        if (wire[i] as Int) == 10
+            lines = lines + 1
+        if (wire[i] as Int) == 4 and (wire[i + 1] as Int) == 20
+            starts = starts + 1
+    test.assert_eq(lines, 3)
+    test.assert_eq(starts, 2)
+    test.assert_eq(wire[0] as Int, 6)
+    // 124 characters and the 3 bytes around them.
+    test.assert_eq(wire[126] as Int, 10)
+    rx = smpserial.rx_new()
+    test.assert_eq(replay(), 200)
+    test.assert_eq(pkt[199] as Int, (199 * 7 + 3) & 0xFF)
+    test.assert_eq(rx.packets, 1)

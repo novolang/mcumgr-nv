@@ -1,0 +1,415 @@
+// image_tests: the image group of SMP over novoboot's slots in RAM.
+//
+//   novo test tests/image_tests.nv
+//
+// The device is bootram.nv's: two slots of 64 erase units of 256 bytes,
+// whose power can be cut after a chosen number of programs and erases.  An
+// image is hostimg.nv's: 256 bytes of header and a payload, unsigned.  A
+// request is written into the session's buffer with smpreq.nv and answered
+// by smpsess.handle, as the serial loop does after it has reassembled one.
+// The driver `upload` behaves as the mcumgr client does: it sends pieces of
+// the file and continues from the offset each response names.
+
+use std.test
+use std.bytes
+use bootram
+use hostimg
+use smphdr
+use smpcbor
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpram
+use smpreq
+use smppack
+
+let CHIP  = 0x413
+let BOARD = 0x96A06A37
+let HB    = 256
+let UNIT  = 256
+
+var s          = smpstate.session()
+var ram        = bootram.ram_slots(UNIT, 64)
+var seq        = 0
+var last_match = false
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(UNIT, 64)
+    smpboot.set_policy(HB, CHIP, BOARD, 0)
+    s = smpstate.session()
+    seq = 0
+    last_match = false
+
+fn payload(n: Int, salt: Int) -> Bytes
+    var out: [Int] = []
+    for i in 0..n
+        list.push(out, (i * 7 + salt * 13 + (i >> 5)) & 0xFF)
+    bytes.from_byte_list(out)
+
+fn image(version: Int, n: Int, salt: Int) -> Bytes
+    hostimg.image(CHIP, BOARD, HB, version, salt, true, payload(n, salt))
+
+fn put_slot(slot: Int, img: Bytes) [mutate]
+    for i in 0..bytes.len(img)
+        bootram.poke(slot, i, bytes.byte_at(img, i) ?? 0xFF)
+
+// Answers the request of `n` bytes in the session's buffer; the response is
+// in the session's transmit buffer.
+fn call(n: Int) -> Int [mutate]
+    smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), RamFile { id: 0 }, var s, n)
+
+fn next_seq() -> Int [mutate]
+    seq = (seq + 1) & 0xFF
+    seq
+
+fn list_images() -> Int [mutate]
+    let n = smpreq.image_list(var s.rx, next_seq(), 0)
+    call(n)
+
+// The hash of the image `img`, as a client reads it in the header.
+fn hash_of(img: Bytes) -> Bytes
+    bytes.slice(img, 0x20, 0x40)
+
+// The entry `k` of the image list in the transmit buffer: the position of its
+// map, or -1.
+fn entry(k: Int) -> Int [mutate]
+    let f = smpcbor.find(var s.tx, SMP_HDR_BYTES, "images")
+    if not f.found or f.major != MAJOR_ARRAY or k >= f.arg
+        return 0 - 1
+    var pos = f.at
+    for _i in 0..k
+        pos = smpcbor.map_end(var s.tx, pos)
+    pos
+
+fn has_flag(at: Int, key: Str) -> Bool [mutate]
+    smpcbor.bool_or(var s.tx, at, key, false)
+
+fn slot_of(at: Int) -> Int [mutate]
+    smpcbor.uint_or(var s.tx, at, "slot", 0 - 1)
+
+// Sends `file` the way mcumgr does, `chunk` bytes at a time, continuing from
+// the offset each response names.  Stops after `limit` requests.  Answers the
+// code of the last response; `last_match` tells whether the last carried
+// `match`.
+fn upload(file: Bytes, chunk: Int, limit: Int) -> Int [mutate]
+    var off = 0
+    var rc = 0
+    last_match = false
+    for _r in 0..limit
+        if off < bytes.len(file)
+            var n = bytes.len(file) - off
+            if n > chunk
+                n = chunk
+            let m = smpreq.image_upload(var s.rx, next_seq(), 0, file, off, n, bytes.zeros(32), false)
+            let t = call(m)
+            rc = smpreq.rc_of(var s.tx)
+            if rc != 0
+                return rc
+            last_match = smpcbor.bool_or(var s.tx, SMP_HDR_BYTES, "match", false)
+            off = smpreq.uint_of(var s.tx, "off", off)
+    rc
+
+fn state_write(hash: Bytes, confirm: Bool) -> Int [mutate]
+    let n = smpreq.image_state(var s.rx, next_seq(), 0, hash, confirm)
+    let t = call(n)
+    smpreq.rc_of(var s.tx)
+
+// Whether slot `slot` holds every byte of `img`, the three state words aside.
+fn holds(slot: Int, img: Bytes) -> Bool [mutate]
+    for i in 0..bytes.len(img)
+        if i < 0xF0 or i >= 0x100
+            if bootram.peek(slot, i) != (bytes.byte_at(img, i) ?? 0)
+                return false
+    true
+
+@test
+fn test_an_empty_state_lists_only_the_running_image() [io, mutate]
+    fresh()
+    let old = image(0x01000200, 2000, 9)
+    put_slot(0, old)
+    let t = list_images()
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let f = smpcbor.find(var s.tx, SMP_HDR_BYTES, "images")
+    test.assert(f.found)
+    test.assert_eq(f.arg, 1)
+    let e = entry(0)
+    test.assert_eq(slot_of(e), 0)
+    test.assert(has_flag(e, "bootable"))
+    test.assert(has_flag(e, "active"))
+    test.assert(has_flag(e, "confirmed"))
+    test.assert(not has_flag(e, "pending"))
+    let v = smpcbor.find(var s.tx, e, "version")
+    test.assert_eq(v.arg, 7)
+    test.assert_eq(s.tx[v.at] as Int, '1')
+    test.assert_eq(s.tx[v.at + 2] as Int, '0')
+    test.assert_eq(s.tx[v.at + 4] as Int, '5')
+    let h = smpcbor.find(var s.tx, e, "hash")
+    test.assert_eq(h.arg, 32)
+    test.assert_eq(s.tx[h.at] as Int, bytes.byte_at(old, 0x20) ?? 0)
+
+@test
+fn test_an_image_is_uploaded_tested_and_confirmed() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img = image(0x01020003, 4501, 1)
+    put_slot(0, old)
+    test.assert_eq(upload(img, 150, 200), 0)
+    test.assert(last_match)
+    test.assert(holds(1, img))
+    test.assert(holds(0, old))
+
+    test.case("the staged image is listed, not pending, with the header's hash")
+    let t = list_images()
+    test.assert_eq(smpcbor.find(var s.tx, SMP_HDR_BYTES, "images").arg, 2)
+    let e = entry(1)
+    test.assert_eq(slot_of(e), 1)
+    test.assert(has_flag(e, "bootable"))
+    test.assert(not has_flag(e, "pending"))
+    let h = smpcbor.find(var s.tx, e, "hash")
+    test.assert_eq(s.tx[h.at + 5] as Int, bytes.byte_at(img, 0x25) ?? 0)
+
+    test.case("a test marks it pending")
+    test.assert_eq(state_write(hash_of(img), false), 0)
+    let e1 = entry(1)
+    test.assert(has_flag(e1, "pending"))
+    test.assert(not has_flag(e1, "permanent"))
+
+    test.case("the restart swaps the slots and the image runs on trial")
+    let _ = smpboot.policy_header_bytes()
+    let act = smpsim.restart(ram)
+    test.assert_eq(act, 2)
+    let t2 = list_images()
+    let a = entry(0)
+    test.assert(has_flag(a, "active"))
+    test.assert(not has_flag(a, "confirmed"))
+    test.assert(not has_flag(a, "pending"))
+    test.assert(holds(0, img))
+    test.assert(holds(1, old))
+
+    test.case("a confirm without a hash makes the running image permanent")
+    test.assert_eq(state_write(bytes.zeros(0), true), 0)
+    let a2 = entry(0)
+    test.assert(has_flag(a2, "confirmed"))
+    test.assert_eq(smpsim.restart(ram), 0)
+    test.assert(holds(0, img))
+
+@test
+fn test_a_package_is_staged_as_the_image_inside_it() [io, mutate]
+    fresh()
+    let img = image(0x01020003, 3000, 4)
+    let pkg = smppack.wrap(img)
+    test.assert_eq(bytes.len(pkg), bytes.len(img) + 72)
+    test.assert_eq(upload(pkg, 200, 200), 0)
+    test.assert(last_match)
+    test.assert(holds(1, img))
+    let t = list_images()
+    let e = entry(0)
+    test.assert_eq(slot_of(e), 1)
+    let h = smpcbor.find(var s.tx, e, "hash")
+    test.assert_eq(s.tx[h.at + 1] as Int, bytes.byte_at(img, 0x21) ?? 0)
+
+    test.case("the package's trailer holds the same hash")
+    test.assert_eq(bytes.byte_at(pkg, bytes.len(img) + 32 + 8 + 3) ?? 0, bytes.byte_at(img, 0x23) ?? 0)
+    test.assert_eq(smppack.unwrap(pkg), img)
+
+@test
+fn test_a_request_at_another_offset_is_answered_with_the_expected_one() [io, mutate]
+    fresh()
+    let img = image(0x01020003, 3000, 4)
+    let m = smpreq.image_upload(var s.rx, next_seq(), 0, img, 0, 200, bytes.zeros(32), false)
+    let t = call(m)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 200)
+
+    test.case("a piece ahead of the expected offset changes nothing")
+    let ops = bootram.ops()
+    let m2 = smpreq.image_upload(var s.rx, next_seq(), 0, img, 500, 100, bytes.zeros(32), false)
+    let t2 = call(m2)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 200)
+    test.assert_eq(bootram.ops(), ops)
+
+    test.case("a piece sent again is taken once")
+    let m3 = smpreq.image_upload(var s.rx, next_seq(), 0, img, 0, 200, bytes.zeros(32), false)
+    let t3 = call(m3)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 200)
+    let m4 = smpreq.image_upload(var s.rx, next_seq(), 0, img, 200, 100, bytes.zeros(32), false)
+    let t4 = call(m4)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 300)
+    let m5 = smpreq.image_upload(var s.rx, next_seq(), 0, img, 200, 100, bytes.zeros(32), false)
+    let t5 = call(m5)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 300)
+
+@test
+fn test_a_first_request_resumes_the_staged_image() [io, mutate]
+    fresh()
+    let img = image(0x01020003, 4501, 1)
+    // 2,800 bytes arrive, then the session is lost, as a reset loses it.
+    var off = 0
+    for _r in 0..60
+        if off < 2800
+            let m = smpreq.image_upload(var s.rx, next_seq(), 0, img, off, 150, bytes.zeros(32), false)
+            let t = call(m)
+            off = smpreq.uint_of(var s.tx, "off", off)
+    s = smpstate.session()
+    let m = smpreq.image_upload(var s.rx, next_seq(), 0, img, 0, 150, bytes.zeros(32), false)
+    let t = call(m)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    // The pages written are 512 bytes; the page the cut may have torn is sent again.
+    let at = smpreq.uint_of(var s.tx, "off", 0 - 1)
+    test.assert(at > 0)
+    test.assert(at <= 2800)
+    test.assert_eq((at - HB) % 512, 0)
+    test.case("the upload ends with the image whole")
+    var rest = 0
+    off = at
+    for _r in 0..80
+        if off < bytes.len(img)
+            var n = bytes.len(img) - off
+            if n > 150
+                n = 150
+            let m2 = smpreq.image_upload(var s.rx, next_seq(), 0, img, off, n, bytes.zeros(32), false)
+            let t2 = call(m2)
+            test.assert_eq(smpreq.rc_of(var s.tx), 0)
+            off = smpreq.uint_of(var s.tx, "off", off)
+    test.assert(holds(1, img))
+
+    test.case("a different image restarts from the beginning")
+    s = smpstate.session()
+    let other = image(0x01020004, 4501, 2)
+    let m3 = smpreq.image_upload(var s.rx, next_seq(), 0, other, 0, 150, bytes.zeros(32), false)
+    let t3 = call(m3)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 150)
+
+@test
+fn test_a_bad_header_is_refused_before_anything_is_erased() [io, mutate]
+    fresh()
+    put_slot(0, image(0x01000000, 2000, 9))
+    let ops = bootram.ops()
+    test.assert_eq(upload(hostimg.image(0x999, BOARD, HB, 1, 1, true, payload(900, 1)), 300, 20), EINVAL)
+    test.assert_eq(upload(hostimg.image(CHIP, 0x999, HB, 1, 1, true, payload(900, 1)), 300, 20), EINVAL)
+    test.assert_eq(upload(hostimg.image(CHIP, BOARD, HB, 1, 1, true, payload(70000, 1)), 300, 20), ENOMEM)
+    test.assert_eq(bootram.ops(), ops)
+
+    test.case("an unsigned image is refused where signing is required")
+    smpboot.set_policy(HB, CHIP, BOARD, 1)
+    test.assert_eq(upload(image(0x01020003, 900, 1), 300, 20), EACCESSDENIED)
+    test.assert_eq(bootram.ops(), ops)
+
+    test.case("an upgrade is refused when the image is not newer")
+    smpboot.set_policy(HB, CHIP, BOARD, 0)
+    let img = image(0x01000000, 900, 1)
+    let m = smpreq.image_upload(var s.rx, next_seq(), 0, img, 0, 300, bytes.zeros(32), true)
+    let t = call(m)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+@test
+fn test_an_image_that_does_not_match_its_hash_is_dropped() [io, mutate]
+    fresh()
+    let img = image(0x01020003, 1500, 1)
+    // One byte of the payload differs from what the header hashes.
+    var bad: [Int] = []
+    for i in 0..bytes.len(img)
+        var b = bytes.byte_at(img, i) ?? 0
+        if i == 700
+            b = b ^ 0x55
+        list.push(bad, b)
+    test.assert_eq(upload(bytes.from_byte_list(bad), 200, 100), ECORRUPT)
+    let t = list_images()
+    test.assert_eq(smpcbor.find(var s.tx, SMP_HDR_BYTES, "images").arg, 0)
+
+@test
+fn test_the_state_write_names_its_errors() [io, mutate]
+    fresh()
+    put_slot(0, image(0x01000000, 2000, 9))
+    let img = image(0x01020003, 1500, 1)
+    test.assert_eq(state_write(hash_of(img), false), ENOENT)
+    test.assert_eq(state_write(bytes.zeros(0), false), EINVAL)
+    test.assert_eq(upload(img, 200, 100), 0)
+    test.assert_eq(state_write(bytes.zeros(7), false), EINVAL)
+    test.assert_eq(state_write(hash_of(image(0x01020003, 1500, 2)), false), ENOENT)
+
+    test.case("a confirm with the hash of the staged image makes it permanent")
+    test.assert_eq(state_write(hash_of(img), true), 0)
+    let e = entry(1)
+    test.assert(has_flag(e, "pending"))
+    test.assert(has_flag(e, "confirmed"))
+    test.assert(has_flag(e, "permanent"))
+    test.assert_eq(smpsim.restart(ram), 2)
+    test.assert_eq(smpsim.restart(ram), 0)
+    test.assert(holds(0, img))
+
+@test
+fn test_an_image_that_failed_its_trial_is_not_listed_and_cannot_be_tested() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img = image(0x01020003, 1500, 1)
+    put_slot(0, old)
+    test.assert_eq(upload(img, 200, 100), 0)
+    test.assert_eq(state_write(hash_of(img), false), 0)
+    test.assert_eq(smpsim.restart(ram), 2)
+    test.assert(holds(0, img))
+    // The image never confirms; the next restart goes back.
+    test.assert_eq(smpsim.restart(ram), 3)
+    test.assert(holds(0, old))
+    let t = list_images()
+    test.assert_eq(smpcbor.find(var s.tx, SMP_HDR_BYTES, "images").arg, 1)
+    test.assert_eq(state_write(hash_of(img), false), ENOENT)
+
+@test
+fn test_erase_refuses_the_slot_the_device_could_go_back_to() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img = image(0x01020003, 1500, 1)
+    put_slot(0, old)
+    test.assert_eq(upload(img, 200, 100), 0)
+    let n = smpreq.image_erase(var s.rx, next_seq(), 0)
+    let t = call(n)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert_eq(bootram.peek(1, 0), 0xFF)
+    test.assert_eq(upload(img, 200, 100), 0)
+    test.assert_eq(state_write(hash_of(img), false), 0)
+    test.assert_eq(smpsim.restart(ram), 2)
+    // Slot A is on trial and slot B holds the image to go back to.
+    let n2 = smpreq.image_erase(var s.rx, next_seq(), 0)
+    let t2 = call(n2)
+    test.assert_eq(smpreq.rc_of(var s.tx), EBADSTATE)
+    test.assert(holds(1, old))
+
+@test
+fn test_slot_info_names_the_slots() [io, mutate]
+    fresh()
+    let n = smpreq.plain(var s.rx, OP_READ, GROUP_IMAGE, 6, next_seq(), 0)
+    let t = call(n)
+    let f = smpcbor.find(var s.tx, SMP_HDR_BYTES, "images")
+    test.assert_eq(f.major, MAJOR_ARRAY)
+    let m = smpcbor.find(var s.tx, f.at, "max_image_size")
+    test.assert_eq(m.arg, 64 * UNIT - HB)
+
+@test
+fn test_every_power_cut_during_an_upload_leaves_an_upload_that_can_continue() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 700, 9)
+    let img = image(0x01020003, 1400, 1)
+    put_slot(0, old)
+    test.assert_eq(upload(img, 200, 100), 0)
+    let total = bootram.ops()
+    var cuts = 0
+    for after in 1..total + 1
+        for tear in 0..2
+            fresh()
+            put_slot(0, old)
+            var t = 0 - 1
+            if tear == 1
+                t = 4
+            bootram.schedule_cut(after, t)
+            let first = upload(img, 200, 100)
+            test.assert(first != 0 or after > total)
+            bootram.restore()
+            // A new session after the cut, as after a reset.
+            s = smpstate.session()
+            test.assert_eq(upload(img, 200, 100), 0)
+            test.assert(last_match)
+            test.assert(holds(1, img))
+            test.assert(holds(0, old))
+            cuts = cuts + 1
+    println("  power-cut loop: ${cuts} cuts of ${total} operations, every one continued to a whole image")

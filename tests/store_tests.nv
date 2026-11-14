@@ -1,0 +1,201 @@
+// store_tests: the image store over novoboot's slots, called directly.
+//
+//   novo test tests/store_tests.nv
+//
+// The group's requests reach the store in an order that keeps most of its
+// refusals from happening.  These tests call the store's methods out of
+// that order and with the flash failing, and check the code each answers.
+
+use std.test
+use std.bytes
+use bootram
+use hostimg
+use smphdr
+use smpstate
+use smpboot
+use smpsim
+
+let CHIP  = 0x413
+let BOARD = 0x96A06A37
+let HB    = 256
+
+var ram         = bootram.ram_slots(256, 64)
+var pg: ImgPage = Vec.new()
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(256, 64)
+    smpboot.set_policy(HB, CHIP, BOARD, 0)
+
+fn store() -> RamStore
+    smpboot.ram_store(ram)
+
+fn image(version: Int, n: Int, salt: Int) -> Bytes
+    var out: [Int] = []
+    for i in 0..n
+        list.push(out, (i * 3 + salt) & 0xFF)
+    hostimg.image(CHIP, BOARD, HB, version, salt, true, bytes.from_byte_list(out))
+
+fn fill(img: Bytes, from: Int, n: Int) [mutate]
+    pg.clear()
+    for i in 0..n
+        let _ = pg.push((bytes.byte_at(img, from + i) ?? 0xFF) as u8)
+
+fn put_slot(slot: Int, img: Bytes) [mutate]
+    for i in 0..bytes.len(img)
+        bootram.poke(slot, i, bytes.byte_at(img, i) ?? 0xFF)
+
+// Stages `img` through the store, a page at a time; answers the first code
+// that is not 0.
+fn stage(img: Bytes) -> Int [mutate]
+    let st = store()
+    fill(img, 0, HB)
+    var rc = st.accept(var pg)
+    if rc != 0
+        return rc
+    rc = st.begin()
+    if rc != 0
+        return rc
+    let body = bytes.len(img) - HB
+    var off = 0
+    for _p in 0..40
+        if off < body
+            var n = body - off
+            if n > 512
+                n = 512
+            fill(img, HB + off, n)
+            rc = st.program(off, var pg)
+            if rc != 0
+                return rc
+            off = off + 512
+    st.finish()
+
+@test
+fn test_calls_out_of_order_are_refused_with_their_codes() [io, mutate]
+    fresh()
+    let st = store()
+    // Nothing is accepted, nothing staged.
+    test.assert_eq(st.begin(), EINVAL)
+    fill(image(0x01000000, 700, 1), HB, 100)
+    test.assert_eq(st.program(0, var pg), EBADSTATE)
+    test.assert_eq(st.test(), ENOENT)
+    test.assert_eq(st.confirm(true), ENOENT)
+    test.assert_eq(st.confirm(false), ENOENT)
+    test.assert_eq(st.erase(), 0)
+    test.assert_eq(st.resume_at(), 0 - 1)
+    test.assert_eq(st.info(1).valid, false)
+    test.assert_eq(st.slot_bytes(0), 64 * 256)
+    test.assert_eq(st.slot_bytes(1), 64 * 256)
+    test.assert_eq(st.header_bytes(), HB)
+
+    test.case("a page past the image is refused once the header is staged")
+    let img = image(0x01020003, 700, 2)
+    fill(img, 0, HB)
+    test.assert_eq(st.accept(var pg), 0)
+    test.assert_eq(st.held_version(), 0x01020003)
+    test.assert_eq(st.held_bytes(), 700)
+    test.assert_eq(st.begin(), 0)
+    test.assert_eq(st.body_bytes(), 700)
+    fill(img, HB, 100)
+    test.assert_eq(st.program(100000, var pg), EINVAL)
+    test.assert_eq(st.program(0, var pg), 0)
+
+@test
+fn test_an_image_whose_bytes_changed_is_not_marked() [io, mutate]
+    fresh()
+    let st = store()
+    test.assert_eq(stage(image(0x01020003, 700, 2)), 0)
+    // A byte of the body changes after the image was checked.
+    bootram.poke(1, HB + 300, 0)
+    test.assert_eq(st.test(), ECORRUPT)
+    test.assert_eq(st.confirm(true), ECORRUPT)
+
+    test.case("an image that fails its check at the end is erased")
+    fresh()
+    let img = image(0x01020003, 700, 3)
+    fill(img, 0, HB)
+    test.assert_eq(st.accept(var pg), 0)
+    test.assert_eq(st.begin(), 0)
+    fill(img, HB, 512)
+    pg[7] = 0 as u8
+    test.assert_eq(st.program(0, var pg), 0)
+    fill(img, HB + 512, 188)
+    test.assert_eq(st.program(512, var pg), 0)
+    test.assert_eq(st.finish(), ECORRUPT)
+    test.assert_eq(st.info(1).valid, false)
+
+@test
+fn test_a_slot_that_failed_its_trial_cannot_be_marked_again() [io, mutate]
+    fresh()
+    let st = store()
+    put_slot(0, image(0x01000000, 500, 9))
+    test.assert_eq(stage(image(0x01020003, 700, 2)), 0)
+    test.assert_eq(st.test(), 0)
+    test.assert_eq(smpsim.restart(ram), 2)
+    test.assert_eq(smpsim.restart(ram), 3)
+    // The failed image is in slot B with its header holding.
+    test.assert_eq(st.test(), EBADSTATE)
+    test.assert_eq(st.info(1).valid, false)
+
+    test.case("the image the device could go back to is not erased")
+    fresh()
+    put_slot(0, image(0x01000000, 500, 9))
+    test.assert_eq(stage(image(0x01020003, 700, 2)), 0)
+    test.assert_eq(st.test(), 0)
+    test.assert_eq(smpsim.restart(ram), 2)
+    // Slot A is on trial; slot B holds the old image.
+    let img = image(0x01030000, 700, 5)
+    fill(img, 0, HB)
+    test.assert_eq(st.accept(var pg), 0)
+    test.assert_eq(st.begin(), EBADSTATE)
+    test.assert_eq(st.erase(), EBADSTATE)
+
+    test.case("an image marked for the next start is not erased")
+    fresh()
+    put_slot(0, image(0x01000000, 500, 9))
+    test.assert_eq(stage(image(0x01020003, 700, 2)), 0)
+    test.assert_eq(st.test(), 0)
+    test.assert_eq(st.erase(), EBADSTATE)
+    test.assert_eq(st.info(1).pending, true)
+
+@test
+fn test_a_flash_that_fails_is_the_unknown_error() [io, mutate]
+    fresh()
+    let st = store()
+    test.assert_eq(stage(image(0x01020003, 700, 2)), 0)
+    // The next program or erase is the cut.
+    bootram.schedule_cut(1, 0 - 1)
+    test.assert_eq(st.test(), EUNKNOWN)
+    bootram.restore()
+    test.assert_eq(st.test(), 0)
+
+    test.case("the second word of a permanent mark")
+    fresh()
+    test.assert_eq(stage(image(0x01020003, 700, 2)), 0)
+    bootram.schedule_cut(2, 0 - 1)
+    test.assert_eq(st.confirm(true), EUNKNOWN)
+    bootram.restore()
+
+    test.case("an erase")
+    fresh()
+    test.assert_eq(stage(image(0x01020003, 700, 2)), 0)
+    bootram.schedule_cut(1, 0 - 1)
+    test.assert_eq(st.erase(), EUNKNOWN)
+    bootram.restore()
+
+    test.case("a header that cannot be programmed")
+    fresh()
+    let img = image(0x01020003, 700, 4)
+    fill(img, 0, HB)
+    test.assert_eq(st.accept(var pg), 0)
+    bootram.schedule_cut(3, 0 - 1)
+    test.assert_eq(st.begin(), EUNKNOWN)
+    bootram.restore()
+
+@test
+fn test_the_running_image_is_confirmed_in_place() [io, mutate]
+    fresh()
+    let st = store()
+    put_slot(0, image(0x01000000, 500, 9))
+    test.assert_eq(st.info(0).confirmed, true)
+    test.assert_eq(st.confirm(false), 0)
+    test.assert_eq(st.confirm(false), 0)

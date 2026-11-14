@@ -1,0 +1,41 @@
+// smprsp: the frame of a response.
+//
+// A response repeats the group, the sequence number and the command of its
+// request, answers in the version the request used, and has the operation
+// that follows the request's: a read response for a read and a write
+// response for a write.  Its body is a map, empty on success.
+//
+// An error is a code under the key `rc`.  With version 1 a group's error is
+// instead the map `err` holding the group and the code, and an error of SMP
+// itself, such as a group the server does not have, stays under `rc`
+// (Zephyr's SMP protocol page, section "Error handling").
+
+use smphdr
+use smpcbor
+
+// Starts the response to `h` in `t`: the header, whose length `finish` sets.
+pub fn begin(var t: SmpBuf, h: SmpHdr)
+    t.clear()
+    smphdr.hdr_put(var t, smphdr.hdr(smphdr.rsp_op(h.op), h.ver, 0, h.group, h.seq, h.id))
+
+// Sets the body length of the header and answers the packet's length.
+pub fn finish(var t: SmpBuf) -> Int
+    smphdr.hdr_set_len(var t, t.len() - SMP_HDR_BYTES)
+    t.len()
+
+// A response that carries only a code, `rc`, which `group_level` says is the
+// error of a group's command.  Answers the packet's length.
+pub fn error(var t: SmpBuf, h: SmpHdr, group_level: Bool, rc: Int) -> Int
+    begin(var t, h)
+    if rc == EOK
+        smpcbor.put_head(var t, MAJOR_MAP, 0)
+    else if group_level and h.ver >= VER_DETAILED
+        smpcbor.put_head(var t, MAJOR_MAP, 1)
+        smpcbor.put_text(var t, "err")
+        smpcbor.put_head(var t, MAJOR_MAP, 2)
+        smpcbor.put_uint(var t, "group", h.group)
+        smpcbor.put_uint(var t, "rc", rc)
+    else
+        smpcbor.put_head(var t, MAJOR_MAP, 1)
+        smpcbor.put_uint(var t, "rc", rc)
+    finish(var t)

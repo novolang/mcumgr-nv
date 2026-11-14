@@ -1,0 +1,218 @@
+// smpcbor: the CBOR an SMP body needs, read and written in a fixed buffer.
+//
+// An SMP request body is one map whose keys are text strings and whose
+// values are integers, booleans, byte strings or text strings.  A response
+// is such a map, now and then holding an array of maps (the image list).
+// This module finds a key in a request and appends heads, strings and
+// pairs to a response.  It builds on cbor-nv's `cborhead`, which reads and
+// writes the initial byte and the argument of an item, and it builds no
+// value tree: a key is looked up by walking the map once, and the position
+// of its value is all that is kept.
+//
+// RFC 8949 section 3 defines the heads.  A map whose length is not given
+// (additional information 31), a tag and a nested map or array in a request
+// are refused: the groups of this package take none of them, and the walk
+// has no stack to follow one.  Positions are byte indexes into the buffer.
+//
+// The functions carry no `@tier` mark because `cborhead` carries none, and a
+// marked function may not call an unmarked one in a host build.  A device
+// build gives every function the embedded tier, so the checks for a heap
+// allocation run on these functions there.
+
+use cborhead
+use smphdr
+
+// The major type of an unsigned integer, RFC 8949 section 3.1.
+pub const MAJOR_UINT = 0
+// The major type of a negative integer.
+pub const MAJOR_NEG = 1
+// The major type of a byte string.
+pub const MAJOR_BYTES = 2
+// The major type of a text string.
+pub const MAJOR_TEXT = 3
+// The major type of an array.
+pub const MAJOR_ARRAY = 4
+// The major type of a map.
+pub const MAJOR_MAP = 5
+// The major type of a tag.
+pub const MAJOR_TAG = 6
+// The major type of the simple values and the floats: false is 20, true 21.
+pub const MAJOR_SIMPLE = 7
+
+// A head read at a position: the major type, the argument, and the position
+// of the first byte after the head.  `ok` is false when the head runs past
+// the end of the buffer, uses an indefinite length or is reserved.
+@value
+struct Item
+    ok: Bool
+    major: Int
+    arg: Int
+    next: Int
+
+// The head that starts at `at`.
+fn head_at(var b: SmpBuf, at: Int) -> Item
+    var s: CborHeadScan = cborhead.scan()
+    var i = at
+    for _k in 0..9
+        if not s.done and i < b.len()
+            s = cborhead.push(s, b[i])
+            i = i + 1
+    Item { ok: s.done and not s.bad and not s.indefinite, major: s.major, arg: s.arg, next: i }
+
+// The position after the item that starts with `it`: a byte or text string
+// is skipped by its length, any other major type of a scalar ends with its
+// head.  A string that runs past `end`, an array, a map and a tag answer -1.
+fn skip_value(it: Item, end: Int) -> Int
+    if not it.ok
+        return 0 - 1
+    if it.major == MAJOR_BYTES or it.major == MAJOR_TEXT
+        if it.arg > end - it.next
+            return 0 - 1
+        return it.next + it.arg
+    if it.major == MAJOR_ARRAY or it.major == MAJOR_MAP or it.major == MAJOR_TAG
+        return 0 - 1
+    it.next
+
+// Whether the text string of `n` bytes at `at` is `key`.
+fn text_is(var b: SmpBuf, at: Int, n: Int, key: Str) -> Bool
+    if str.len(key) != n
+        return false
+    for i in 0..n
+        if (b[at + i] as Int) != str.byte_at_or(key, i, 0 - 1)
+            return false
+    true
+
+// The map that starts at `at` and ends at `end`, checked: a definite map of
+// text keys, each value a scalar or a string that ends inside the buffer.
+// Answers the number of pairs, or -1 when the bytes are not such a map.  The
+// map must end exactly at `end`.
+pub fn check_map(var b: SmpBuf, at: Int, end: Int) -> Int
+    if end > b.len() or at >= end
+        return 0 - 1
+    let m: Item = head_at(var b, at)
+    if not m.ok or m.major != MAJOR_MAP or m.arg > 64
+        return 0 - 1
+    var pos = m.next
+    for _p in 0..m.arg
+        let k: Item = head_at(var b, pos)
+        if not k.ok or k.major != MAJOR_TEXT or k.arg > end - k.next
+            return 0 - 1
+        let v: Item = head_at(var b, k.next + k.arg)
+        pos = skip_value(v, end)
+        if pos < 0
+            return 0 - 1
+    if pos != end
+        return 0 - 1
+    m.arg
+
+// The position after the flat map that starts at `at`, -1 when what starts
+// there is not a definite map of text keys with scalar and string values.
+// A response holds such maps inside an array, and this steps over one.
+pub fn map_end(var b: SmpBuf, at: Int) -> Int
+    let m: Item = head_at(var b, at)
+    if not m.ok or m.major != MAJOR_MAP
+        return 0 - 1
+    var pos = m.next
+    for _p in 0..m.arg
+        let k: Item = head_at(var b, pos)
+        if not k.ok or k.major != MAJOR_TEXT or k.arg > b.len() - k.next
+            return 0 - 1
+        let v: Item = head_at(var b, k.next + k.arg)
+        pos = skip_value(v, b.len())
+        if pos < 0
+            return 0 - 1
+    pos
+
+// What `find` answers: whether the key is present, its value's major type
+// and argument, the position of the value's first payload byte (a string's
+// first byte; the position after the head for any other type) and the
+// position of the value's head.
+pub @value
+struct Found
+    found: Bool
+    major: Int
+    arg: Int
+    at: Int
+    head: Int
+
+// Looks for the text key `key` in the map that starts at `at`.  The map has
+// passed `check_map`.
+pub fn find(var b: SmpBuf, at: Int, key: Str) -> Found
+    let m: Item = head_at(var b, at)
+    var pos = m.next
+    for _p in 0..m.arg
+        let k: Item = head_at(var b, pos)
+        let v: Item = head_at(var b, k.next + k.arg)
+        if text_is(var b, k.next, k.arg, key)
+            return Found { found: true, major: v.major, arg: v.arg, at: v.next, head: k.next + k.arg }
+        pos = skip_value(v, b.len())
+    Found { found: false, major: 0, arg: 0, at: 0, head: 0 }
+
+// The unsigned integer under `key`, or `fallback` when the key is absent or
+// holds something else.
+pub fn uint_or(var b: SmpBuf, at: Int, key: Str, fallback: Int) -> Int
+    let f: Found = find(var b, at, key)
+    if f.found and f.major == MAJOR_UINT
+        return f.arg
+    fallback
+
+// Whether the key is present with a value of the given major type.
+pub fn has(var b: SmpBuf, at: Int, key: Str, major: Int) -> Bool
+    let f: Found = find(var b, at, key)
+    f.found and f.major == major
+
+// The boolean under `key`, or `fallback` when the key is absent or holds
+// something else.
+pub fn bool_or(var b: SmpBuf, at: Int, key: Str, fallback: Bool) -> Bool
+    let f: Found = find(var b, at, key)
+    if f.found and f.major == MAJOR_SIMPLE
+        if f.arg == 21
+            return true
+        if f.arg == 20
+            return false
+    fallback
+
+// ── Writing ─────────────────────────────────────────────────────────────
+
+// Whether `n` more bytes fit in `t`.
+pub fn room(var t: SmpBuf, n: Int) -> Bool
+    t.capacity() - t.len() >= n
+
+// Appends the head of `major` and `arg`.
+pub fn put_head(var t: SmpBuf, major: Int, arg: Int)
+    let e: CborEmit = cborhead.emit_head(major, arg)
+    for k in 0..e.len
+        let _ = t.push(e.out[k])
+
+// Appends the text string `s`.
+pub fn put_text(var t: SmpBuf, s: Str)
+    let n = str.len(s)
+    put_head(var t, MAJOR_TEXT, n)
+    for i in 0..n
+        let _ = t.push(str.byte_at_or(s, i, 0) as u8)
+
+// Appends the key `key` and an unsigned integer.
+pub fn put_uint(var t: SmpBuf, key: Str, v: Int)
+    put_text(var t, key)
+    put_head(var t, MAJOR_UINT, v)
+
+// Appends the key `key` and a boolean.
+pub fn put_bool(var t: SmpBuf, key: Str, v: Bool)
+    put_text(var t, key)
+    if v
+        put_head(var t, MAJOR_SIMPLE, 21)
+    else
+        put_head(var t, MAJOR_SIMPLE, 20)
+
+// Appends the key `key` and a text string.
+pub fn put_str(var t: SmpBuf, key: Str, v: Str)
+    put_text(var t, key)
+    put_text(var t, v)
+
+// Appends the key `key` and a byte string of the `n` bytes of `src` from
+// `from`.
+pub fn put_bytes_from(var t: SmpBuf, key: Str, var src: SmpBuf, from: Int, n: Int)
+    put_text(var t, key)
+    put_head(var t, MAJOR_BYTES, n)
+    for i in 0..n
+        let _ = t.push(src[from + i])

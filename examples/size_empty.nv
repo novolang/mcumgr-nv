@@ -1,0 +1,14 @@
+// size_empty: a device program with no update code.
+//
+//   novo build --target=<board> --role=application examples/size_empty.nv
+//
+// The size report of a device program compares its flash and RAM with this
+// program's, which only starts the board, writes a line and feeds the
+// watchdog.
+
+@tier(embedded)
+fn main() [hw]
+    bsp.board.init()
+    hal.uart.write("ready\n")
+    while true
+        hal.watchdog.feed()

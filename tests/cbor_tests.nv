@@ -1,0 +1,191 @@
+// cbor_tests: the SMP header and the flat CBOR maps of a body.
+//
+//   novo test tests/cbor_tests.nv
+//
+// The bytes of the maps are written out by hand from RFC 8949 section 3:
+// `a2 63 6f 66 66 05 61 64 41 78` is the map {"off": 5, "d": h'78'}.
+
+use std.test
+use smphdr
+use smpcbor
+
+var b: SmpBuf = Vec.new()
+
+fn load(bs: [Int]) [mutate]
+    b.clear()
+    for x in bs
+        let _ = b.push(x as u8)
+
+@test
+fn test_a_header_is_eight_bytes_in_the_order_the_protocol_page_draws() [io, mutate]
+    b.clear()
+    smphdr.hdr_put(var b, smphdr.hdr(OP_WRITE_RSP, VER_DETAILED, 0x0102, GROUP_IMAGE, 0x37, 5))
+    test.assert_eq(b.len(), SMP_HDR_BYTES)
+    // Version 1 in bits 3 and 4, operation 3 in bits 0 to 2.
+    test.assert_eq(b[0] as Int, 0x0B)
+    test.assert_eq(b[1] as Int, 0)
+    test.assert_eq(b[2] as Int, 0x01)
+    test.assert_eq(b[3] as Int, 0x02)
+    test.assert_eq(b[4] as Int, 0)
+    test.assert_eq(b[5] as Int, 1)
+    test.assert_eq(b[6] as Int, 0x37)
+    test.assert_eq(b[7] as Int, 5)
+    let h = smphdr.hdr_read(var b)
+    test.assert(h.ok)
+    test.assert_eq(h.op, OP_WRITE_RSP)
+    test.assert_eq(h.ver, VER_DETAILED)
+    test.assert_eq(h.len, 0x0102)
+    test.assert_eq(h.group, GROUP_IMAGE)
+    test.assert_eq(h.seq, 0x37)
+    test.assert_eq(h.id, 5)
+    test.assert_eq(h.flags, 0)
+
+    test.case("the length is set after the body is written")
+    smphdr.hdr_set_len(var b, 0x0304)
+    test.assert_eq(smphdr.hdr_read(var b).len, 0x0304)
+
+    test.case("a response has the operation that follows its request's")
+    test.assert_eq(smphdr.rsp_op(OP_READ), OP_READ_RSP)
+    test.assert_eq(smphdr.rsp_op(OP_WRITE), OP_WRITE_RSP)
+
+@test
+fn test_a_header_that_is_short_or_reserved_is_not_ok() [io, mutate]
+    load([0, 0, 0, 0])
+    test.assert(not smphdr.hdr_read(var b).ok)
+    // A set reserved bit.
+    load([0x20, 0, 0, 0, 0, 0, 1, 0])
+    test.assert(not smphdr.hdr_read(var b).ok)
+    // Version 2 is not defined.
+    load([0x10, 0, 0, 0, 0, 0, 1, 0])
+    test.assert(not smphdr.hdr_read(var b).ok)
+    load([0x02, 0, 0, 0, 0, 0, 1, 0])
+    test.assert(smphdr.hdr_read(var b).ok)
+
+@test
+fn test_a_key_is_found_in_any_position() [io, mutate]
+    // {"off": 5, "d": h'78', "len": 300, "ok": true}
+    load([0xA4, 0x63, 0x6F, 0x66, 0x66, 0x05, 0x61, 0x64, 0x41, 0x78, 0x63, 0x6C, 0x65, 0x6E,
+          0x19, 0x01, 0x2C, 0x62, 0x6F, 0x6B, 0xF5])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 4)
+    test.assert_eq(smpcbor.uint_or(var b, 0, "off", 0 - 1), 5)
+    test.assert_eq(smpcbor.uint_or(var b, 0, "len", 0 - 1), 300)
+    test.assert_eq(smpcbor.uint_or(var b, 0, "none", 77), 77)
+    test.assert(smpcbor.bool_or(var b, 0, "ok", false))
+    test.assert(smpcbor.has(var b, 0, "d", MAJOR_BYTES))
+    test.assert(not smpcbor.has(var b, 0, "d", MAJOR_TEXT))
+    let f = smpcbor.find(var b, 0, "d")
+    test.assert(f.found)
+    test.assert_eq(f.arg, 1)
+    test.assert_eq(b[f.at] as Int, 0x78)
+    test.assert_eq(f.head, 8)
+
+    test.case("a key holding another type answers the fallback")
+    test.assert_eq(smpcbor.uint_or(var b, 0, "d", 9), 9)
+    test.assert(smpcbor.bool_or(var b, 0, "off", true))
+    test.assert(not smpcbor.bool_or(var b, 0, "len", false))
+
+    test.case("a longer key is not a shorter one")
+    test.assert(not smpcbor.find(var b, 0, "of").found)
+    test.assert(not smpcbor.find(var b, 0, "offs").found)
+
+@test
+fn test_false_and_wide_arguments_are_read() [io, mutate]
+    // {"a": false, "b": 4294967296, "c": 65536, "d": 24}
+    load([0xA4, 0x61, 0x61, 0xF4, 0x61, 0x62, 0x1B, 0, 0, 0, 1, 0, 0, 0, 0, 0x61, 0x63, 0x1A, 0, 1, 0, 0,
+          0x61, 0x64, 0x18, 0x18])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 4)
+    test.assert(not smpcbor.bool_or(var b, 0, "a", true))
+    test.assert_eq(smpcbor.uint_or(var b, 0, "b", 0), 4294967296)
+    test.assert_eq(smpcbor.uint_or(var b, 0, "c", 0), 65536)
+    test.assert_eq(smpcbor.uint_or(var b, 0, "d", 0), 24)
+    // A simple value that is neither true nor false answers the fallback.
+    load([0xA1, 0x61, 0x61, 0xF6])
+    test.assert(smpcbor.bool_or(var b, 0, "a", true))
+    test.assert(not smpcbor.bool_or(var b, 0, "a", false))
+
+@test
+fn test_a_body_that_is_not_a_flat_map_is_refused() [io, mutate]
+    // Not a map.
+    load([0x81, 0x01])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    // Nothing at all.
+    b.clear()
+    test.assert_eq(smpcbor.check_map(var b, 0, 0), 0 - 1)
+    // A map of a length that is not given.
+    load([0xBF, 0x61, 0x61, 0x01, 0xFF])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    // A nested map, a nested array and a tag as values.
+    load([0xA1, 0x61, 0x61, 0xA0])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    load([0xA1, 0x61, 0x61, 0x80])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    load([0xA1, 0x61, 0x61, 0xC1, 0x01])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    // A key that is not text.
+    load([0xA1, 0x01, 0x01])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    // A string that runs past the end, a key that does, a head that does.
+    load([0xA1, 0x61, 0x61, 0x45, 0x01])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    load([0xA1, 0x65, 0x61, 0x62])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    load([0xA1, 0x61, 0x61, 0x1A, 0x00])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    // A map with a byte after it, and a map with too many pairs.
+    load([0xA1, 0x61, 0x61, 0x01, 0x00])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    load([0xB8, 0x41, 0x00])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    // A reserved additional information.
+    load([0xA1, 0x61, 0x61, 0x1C])
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 0 - 1)
+    // An end past the buffer.
+    load([0xA0])
+    test.assert_eq(smpcbor.check_map(var b, 0, 5), 0 - 1)
+    test.assert_eq(smpcbor.check_map(var b, 0, 1), 0)
+
+@test
+fn test_a_map_inside_an_array_is_stepped_over() [io, mutate]
+    // [{"a": 1, "b": h'0102'}, {"c": true}]
+    load([0x82, 0xA2, 0x61, 0x61, 0x01, 0x61, 0x62, 0x42, 0x01, 0x02, 0xA1, 0x61, 0x63, 0xF5])
+    test.assert_eq(smpcbor.map_end(var b, 1), 10)
+    test.assert_eq(smpcbor.map_end(var b, 10), 14)
+    test.assert_eq(smpcbor.uint_or(var b, 10, "c", 0), 0)
+    test.assert(smpcbor.bool_or(var b, 10, "c", false))
+    // What is not a flat map answers -1: a number, a nested map, a cut key, a cut value.
+    test.assert_eq(smpcbor.map_end(var b, 0), 0 - 1)
+    load([0xA1, 0x61, 0x61, 0xA0])
+    test.assert_eq(smpcbor.map_end(var b, 0), 0 - 1)
+    load([0xA1, 0x65, 0x61])
+    test.assert_eq(smpcbor.map_end(var b, 0), 0 - 1)
+    load([0xA1, 0x61, 0x61, 0x1A, 0x00])
+    test.assert_eq(smpcbor.map_end(var b, 0), 0 - 1)
+
+@test
+fn test_heads_strings_and_pairs_are_written() [io, mutate]
+    b.clear()
+    smpcbor.put_head(var b, MAJOR_MAP, 5)
+    smpcbor.put_uint(var b, "n", 1000)
+    smpcbor.put_bool(var b, "t", true)
+    smpcbor.put_bool(var b, "f", false)
+    smpcbor.put_str(var b, "s", "hi")
+    var src: SmpBuf = Vec.new()
+    for i in 0..4
+        let _ = src.push((0x10 + i) as u8)
+    smpcbor.put_bytes_from(var b, "x", var src, 1, 2)
+    test.assert_eq(smpcbor.check_map(var b, 0, b.len()), 5)
+    test.assert_eq(smpcbor.uint_or(var b, 0, "n", 0), 1000)
+    test.assert(smpcbor.bool_or(var b, 0, "t", false))
+    test.assert(not smpcbor.bool_or(var b, 0, "f", true))
+    let s = smpcbor.find(var b, 0, "s")
+    test.assert_eq(s.major, MAJOR_TEXT)
+    test.assert_eq(b[s.at] as Int, 'h')
+    let x = smpcbor.find(var b, 0, "x")
+    test.assert_eq(x.arg, 2)
+    test.assert_eq(b[x.at] as Int, 0x11)
+    test.assert_eq(b[x.at + 1] as Int, 0x12)
+
+    test.case("a head the buffer cannot hold is cut, and `room` says so")
+    b.clear()
+    test.assert(smpcbor.room(var b, b.capacity()))
+    test.assert(not smpcbor.room(var b, b.capacity() + 1))

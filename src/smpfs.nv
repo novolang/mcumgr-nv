@@ -1,0 +1,130 @@
+// smpfs: the file group of SMP (group 8), the server's half.
+//
+// Zephyr's SMP group 8 page describes the commands this module answers.  A
+// file is named by an absolute path in `name`, the protocol keeps no state
+// and the client tracks the offset:
+//
+//   0  file    read: the bytes at `off` of the file `name`, with `len`, the
+//              file's length; write: the bytes under `data` at `off`, with
+//              `len`, the length of the whole file, in the request at `off` 0
+//   1  status  read: the length of the file `name`
+//   4  close   write: closes the handles of a transfer that stalled; the
+//              server holds none, so it answers an empty map
+//
+// The commands hash and supported types answer ENOTSUP.
+//
+// The device is a `FileStore`: it looks a name up in the request buffer and
+// reads or writes the bytes.  A download answers at most `chunk_bytes`
+// octets, and less where the response buffer is smaller.  `smpram.nv` is a
+// store that keeps one file in RAM.
+
+use mcumgr_nv.CONFIG
+use smphdr
+use smpcbor
+use smprsp
+use smpstate
+
+// What the file group needs of the device.  A name is a span of the request
+// buffer `b`.
+pub trait FileStore[e]
+    // The length of the file, -1 when there is none.
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [e]
+    // Appends the `n` bytes at `off` of the file to `out`.  ENOENT when there
+    // is no such file, EINVAL when the bytes are not in it.
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [e]
+    // Writes the bytes of `data`, a span of `b`, at `off` of the file, whose
+    // whole length is `total` when `off` is 0.  EMSGSIZE when the file is
+    // larger than the store takes, EINVAL for an offset that is not the end
+    // of what was written.
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [e]
+
+// A store for a device that serves no files: no file exists and none can be
+// written.
+pub @value
+struct NoFiles
+    id: Int
+
+impl FileStore[mutate] for NoFiles
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [mutate]
+        0 - 1
+
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [mutate]
+        ENOENT
+
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [mutate]
+        ENOTSUP
+
+// The name under `name` of the request, as a span of it; the length -1 when
+// it is absent or is not a text string.
+fn name_of(var s: Smp) -> Span
+    let f = smpcbor.find(var s.rx, SMP_HDR_BYTES, "name")
+    if f.found and f.major == MAJOR_TEXT
+        return Span { at: f.at, n: f.arg }
+    Span { at: 0, n: 0 - 1 }
+
+fn download<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let name = name_of(var s)
+    let off = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "off", 0)
+    if name.n < 0
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    let len = files.file_len(var s.rx, name)
+    if len < 0
+        return smprsp.error(var s.tx, h, true, ENOENT)
+    var n = len - off
+    if n < 0
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    // The schema keeps `chunk_bytes` 64 below `smp_buf_bytes`, which the
+    // response's keys need.
+    if n > mcumgr_nv.CONFIG.CHUNK_BYTES
+        n = mcumgr_nv.CONFIG.CHUNK_BYTES
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 3)
+    smpcbor.put_uint(var s.tx, "off", off)
+    smpcbor.put_uint(var s.tx, "len", len)
+    smpcbor.put_text(var s.tx, "data")
+    smpcbor.put_head(var s.tx, MAJOR_BYTES, n)
+    let rc = files.file_read(var s.rx, name, off, n, var s.tx)
+    if rc != EOK
+        return smprsp.error(var s.tx, h, true, rc)
+    smprsp.finish(var s.tx)
+
+fn upload<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let name = name_of(var s)
+    let off = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "off", 0 - 1)
+    let data = smpcbor.find(var s.rx, SMP_HDR_BYTES, "data")
+    let total = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "len", 0 - 1)
+    if name.n < 0 or off < 0 or not data.found or data.major != MAJOR_BYTES
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    if off == 0 and total < 0
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    let rc = files.file_write(var s.rx, name, off, total, Span { at: data.at, n: data.arg })
+    if rc != EOK
+        return smprsp.error(var s.tx, h, true, rc)
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+    smpcbor.put_uint(var s.tx, "off", off + data.arg)
+    smprsp.finish(var s.tx)
+
+fn status<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let name = name_of(var s)
+    if name.n < 0
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    let len = files.file_len(var s.rx, name)
+    if len < 0
+        return smprsp.error(var s.tx, h, true, ENOENT)
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+    smpcbor.put_uint(var s.tx, "len", len)
+    smprsp.finish(var s.tx)
+
+// The response to a request of the file group in `s.rx`; the packet's length.
+pub fn handle<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    if h.id == 0 and h.op == OP_READ
+        return download(files, var s, h)
+    if h.id == 0 and h.op == OP_WRITE
+        return upload(files, var s, h)
+    if h.id == 1 and h.op == OP_READ
+        return status(files, var s, h)
+    if h.id == 4 and h.op == OP_WRITE
+        return smprsp.error(var s.tx, h, true, EOK)
+    smprsp.error(var s.tx, h, true, ENOTSUP)

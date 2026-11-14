@@ -1,0 +1,90 @@
+[package]
+name        = "mcumgr-nv"
+version     = "0.1.0"
+description = "The server half of SMP, the Simple Management Protocol of MCUmgr, for a device with no heap allocator: the 8-byte header, flat CBOR maps read and written over cbor-nv's head codec, the image, OS and file groups as traits a device implements, the console framing of the serial transport, an image store over the novoboot slot writer, and a host client that speaks the same frames to a pty or a TCP socket."
+license     = "Apache-2.0"
+stability   = "experimental"
+
+# `host`, because a device keeps its session in a module-level variable and
+# a store writes flash, which are the `[mutate]` and `[hw]` effects.  The
+# modules a device links are the ones tests/embedded_probe.nv and the
+# programs in examples/ build for a microcontroller; smpclient and the
+# command in src/main.nv read files and open sockets and are the host half.
+layer       = "host"
+
+category    = "embedded"
+tags        = ["mcumgr", "smp", "dfu", "fota", "firmware-update", "bootloader", "serial", "cbor", "embedded", "no-alloc"]
+repository  = "https://github.com/novolang/mcumgr-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.25.0"
+
+# The command: `mcumgr-nv echo`, `image list`, `image upload`, `reset`, `fs upload` and the other
+# requests of the client, over a serial device or a TCP socket.
+main        = "src/main.nv"
+
+# The programs of examples/: the server a host runs for the reference client,
+# and the device programs of the two boards that have a [flash] table and a
+# debug probe on the bench.  Each builds for its own target; the device ones
+# with --role=application.
+[[bin]]
+name = "host_server"
+path = "examples/host_server.nv"
+
+[[bin]]
+name = "nrf52832_device"
+path = "examples/nrf52832_device.nv"
+
+[[bin]]
+name = "stm32f407_device"
+path = "examples/stm32f407_device.nv"
+
+# The program that calls the image store and nothing of the protocol, which the
+# size report of a device program is compared with.
+[[bin]]
+name = "size_writer"
+path = "examples/size_writer.nv"
+
+[docs.pages]
+"README.md" = "SMP, the protocol of MCUmgr, for a device with no heap"
+
+[dependencies]
+# The head codec: CBOR's initial byte and argument, read a byte at a time and
+# written into a nine-byte value.  Only the `cborhead` module is used; the
+# value tree of the rest of the package allocates and does not build for a
+# microcontroller.
+cbor-nv = "^0.1.0"
+
+# The slot writer (bootslot.nv), the NOVB header's checks (bootimg.nv) and
+# the RAM slots a suite cuts the power of (bootram.nv).  By path while the
+# two packages are developed together; a published release names a version.
+novoboot = { path = "../../novo/orbit/novoboot" }
+
+# Package configuration (docs/config.md).  The three keys size the buffers of a
+# session; smpbudget.nv adds them up and holds the sum to the total that
+# `novo config explain` prints.
+[config.smp_buf_bytes]
+type       = "int"
+default    = 512
+min        = 128
+max        = 4096
+unit       = "bytes"
+bytes_expr = "smp_buf_bytes * 2 + 512 + 128"
+doc        = "size of the buffer one request is reassembled in and of the buffer one response is written to, in octets; the answer of the OS group's parameters request"
+
+[config.chunk_bytes]
+type       = "int"
+default    = 256
+min        = 16
+max        = 1024
+unit       = "bytes"
+at_most    = "smp_buf_bytes"
+doc        = "most file octets one download response carries; a download response also holds its keys, so the chunk is at most 64 less than smp_buf_bytes"
+
+[config.max_file_bytes]
+type       = "int"
+default    = 1024
+min        = 64
+max        = 65536
+unit       = "bytes"
+bytes      = 1
+doc        = "largest file the RAM file store accepts, in octets"

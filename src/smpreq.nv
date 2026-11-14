@@ -1,0 +1,152 @@
+// smpreq: requests to an SMP server, and the readings of its responses.
+//
+// A request is the header and a map in an `SmpBuf`.  Each builder clears the
+// buffer, writes one request of the groups this package serves and answers
+// the packet's length.  The readers take a response in a buffer and answer
+// the numbers and strings the commands of the groups return.  The host
+// client builds on these, and so do the tests of the server.
+//
+// A byte string argument is a `Bytes`.
+
+use std.bytes
+use smphdr
+use smpcbor
+
+// Starts a request in `b`.
+fn start(var b: SmpBuf, op: Int, group: Int, id: Int, seq: Int, ver: Int)
+    b.clear()
+    smphdr.hdr_put(var b, smphdr.hdr(op, ver, 0, group, seq, id))
+
+// Sets the length of the body and answers the packet's length.
+fn close(var b: SmpBuf) -> Int
+    smphdr.hdr_set_len(var b, b.len() - SMP_HDR_BYTES)
+    b.len()
+
+// Appends the byte string `data` of `n` bytes from `from` under `key`.
+fn put_bytes(var b: SmpBuf, key: Str, data: Bytes, from: Int, n: Int)
+    smpcbor.put_text(var b, key)
+    smpcbor.put_head(var b, MAJOR_BYTES, n)
+    for i in 0..n
+        let _ = b.push((bytes.byte_at(data, from + i) ?? 0) as u8)
+
+// An echo request.
+pub fn echo(var b: SmpBuf, seq: Int, ver: Int, text: Str) -> Int
+    start(var b, OP_WRITE, GROUP_OS, 0, seq, ver)
+    smpcbor.put_head(var b, MAJOR_MAP, 1)
+    smpcbor.put_str(var b, "d", text)
+    close(var b)
+
+// A request with an empty map for `id` of `group`.
+pub fn plain(var b: SmpBuf, op: Int, group: Int, id: Int, seq: Int, ver: Int) -> Int
+    start(var b, op, group, id, seq, ver)
+    smpcbor.put_head(var b, MAJOR_MAP, 0)
+    close(var b)
+
+// A reset request.
+pub fn reset(var b: SmpBuf, seq: Int, ver: Int) -> Int
+    plain(var b, OP_WRITE, GROUP_OS, 5, seq, ver)
+
+// A parameters request.
+pub fn params(var b: SmpBuf, seq: Int, ver: Int) -> Int
+    plain(var b, OP_READ, GROUP_OS, 6, seq, ver)
+
+// An image list request.
+pub fn image_list(var b: SmpBuf, seq: Int, ver: Int) -> Int
+    plain(var b, OP_READ, GROUP_IMAGE, 0, seq, ver)
+
+// An image erase request.
+pub fn image_erase(var b: SmpBuf, seq: Int, ver: Int) -> Int
+    plain(var b, OP_WRITE, GROUP_IMAGE, 5, seq, ver)
+
+// A state write: `hash` is the 32 bytes of the image, or empty for none, and
+// `confirm` says whether to confirm the image or to test it.
+pub fn image_state(var b: SmpBuf, seq: Int, ver: Int, hash: Bytes, confirm: Bool) -> Int
+    start(var b, OP_WRITE, GROUP_IMAGE, 0, seq, ver)
+    if bytes.len(hash) > 0
+        smpcbor.put_head(var b, MAJOR_MAP, 2)
+        put_bytes(var b, "hash", hash, 0, bytes.len(hash))
+    else
+        smpcbor.put_head(var b, MAJOR_MAP, 1)
+    smpcbor.put_bool(var b, "confirm", confirm)
+    close(var b)
+
+// An upload request carrying the `n` bytes of `file` from `off`.  The first
+// request, at `off` 0, also carries the length of the file and its SHA-256
+// `sha`.
+pub fn image_upload(var b: SmpBuf, seq: Int, ver: Int, file: Bytes, off: Int, n: Int, sha: Bytes,
+                    upgrade: Bool) -> Int
+    start(var b, OP_WRITE, GROUP_IMAGE, 1, seq, ver)
+    var pairs = 3
+    if off == 0
+        pairs = pairs + 1
+        if bytes.len(sha) > 0
+            pairs = pairs + 1
+        if upgrade
+            pairs = pairs + 1
+    smpcbor.put_head(var b, MAJOR_MAP, pairs)
+    smpcbor.put_uint(var b, "image", 0)
+    smpcbor.put_uint(var b, "off", off)
+    if off == 0
+        smpcbor.put_uint(var b, "len", bytes.len(file))
+        if bytes.len(sha) > 0
+            put_bytes(var b, "sha", sha, 0, bytes.len(sha))
+        if upgrade
+            smpcbor.put_bool(var b, "upgrade", true)
+    put_bytes(var b, "data", file, off, n)
+    close(var b)
+
+// A file upload request carrying the `n` bytes of `file` from `off`.
+pub fn fs_upload(var b: SmpBuf, seq: Int, ver: Int, name: Str, file: Bytes, off: Int, n: Int) -> Int
+    start(var b, OP_WRITE, GROUP_FS, 0, seq, ver)
+    var pairs = 3
+    if off == 0
+        pairs = 4
+    smpcbor.put_head(var b, MAJOR_MAP, pairs)
+    smpcbor.put_str(var b, "name", name)
+    if off == 0
+        smpcbor.put_uint(var b, "len", bytes.len(file))
+    smpcbor.put_uint(var b, "off", off)
+    put_bytes(var b, "data", file, off, n)
+    close(var b)
+
+// A file download request for the bytes at `off`.
+pub fn fs_download(var b: SmpBuf, seq: Int, ver: Int, name: Str, off: Int) -> Int
+    start(var b, OP_READ, GROUP_FS, 0, seq, ver)
+    smpcbor.put_head(var b, MAJOR_MAP, 2)
+    smpcbor.put_str(var b, "name", name)
+    smpcbor.put_uint(var b, "off", off)
+    close(var b)
+
+// A file status request.
+pub fn fs_status(var b: SmpBuf, seq: Int, ver: Int, name: Str) -> Int
+    start(var b, OP_READ, GROUP_FS, 1, seq, ver)
+    smpcbor.put_head(var b, MAJOR_MAP, 1)
+    smpcbor.put_str(var b, "name", name)
+    close(var b)
+
+// ── Readings ────────────────────────────────────────────────────────────
+
+// The code a response carries: the top-level `rc`, else the `rc` of the
+// `err` map, else 0.
+pub fn rc_of(var b: SmpBuf) -> Int
+    let top = smpcbor.uint_or(var b, SMP_HDR_BYTES, "rc", 0 - 1)
+    if top >= 0
+        return top
+    let e = smpcbor.find(var b, SMP_HDR_BYTES, "err")
+    if e.found and e.major == MAJOR_MAP
+        return smpcbor.uint_or(var b, e.head, "rc", 0)
+    0
+
+// The unsigned integer under `key` of the response, or `fallback`.
+pub fn uint_of(var b: SmpBuf, key: Str, fallback: Int) -> Int
+    smpcbor.uint_or(var b, SMP_HDR_BYTES, key, fallback)
+
+// The text string under `key`, or "" when there is none.
+pub fn text_of(var b: SmpBuf, key: Str) -> Str
+    let f = smpcbor.find(var b, SMP_HDR_BYTES, key)
+    if not f.found or f.major != MAJOR_TEXT
+        return ""
+    var out: [Int] = []
+    for i in 0..f.arg
+        list.push(out, b[f.at + i] as Int)
+    bytes.to_str(bytes.from_byte_list(out))

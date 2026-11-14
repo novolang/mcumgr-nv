@@ -1,0 +1,286 @@
+// smpboot: the image group over the novoboot slot writer.
+//
+// novoboot lays a device's flash out as two slots, A and B, with a swap area
+// and a status region.  The image that runs is in slot A.  An update is
+// written into slot B and marked, and the bootloader swaps the slots at the
+// next reset and starts the update on trial.  The header of each image
+// carries three state words, pending, tried and confirmed, and this module
+// reads them as MCUboot's flags and writes them for `test` and `confirm`:
+//
+//   slot 0 is slot A: `active`, `bootable`; `confirmed` when its confirmed
+//          word is set or when it was never on trial (an image written by a
+//          probe); never `pending`
+//   slot 1 is slot B: listed when its header holds and its trial has not
+//          failed; `pending` when marked and not yet tried; `permanent`
+//          when marked pending and confirmed together
+//   test           programs slot B's pending word
+//   confirm        programs slot A's confirmed word, or with a staged image
+//                  programs slot B's pending and confirmed words, so that the
+//                  bootloader's rule starts it and never reverts it
+//   erase          erases slot B, except where the writer refuses
+//
+// The image version `ImgInfo` carries is the header's, major << 24 | minor
+// << 16 | patch, and its hash the header's SHA-256 (offset 0x20), which is
+// what a client sees under `hash`.
+//
+// One `RamStore` serves tests and a host server: its slots are `bootram`'s.
+// One `BoardStore` serves a board: its slots are the ones the manifest's
+// `[flash]` table names, through `hal.boot`.  Both read the image policy,
+// the header size, the chip, the board and the signing rule, from
+// `set_policy`, which a program calls once at start-up.
+
+use bootimg
+use bootslot
+use bootram
+use bootdev
+use smphdr
+use smpimg
+use smpstate
+
+var pol: Policy = bootdev.policy(0, 0, 0, 0)
+
+// Sets what an image must match: the header size, the chip's identity word
+// and the board's id of the manifest's `[flash]` table, and 1 when its
+// `signing` key says "required".
+pub fn set_policy(header_bytes: Int, chip: Int, board: Int, required: Int) [mutate]
+    pol = bootdev.policy(header_bytes, chip, board, required)
+
+// The policy `set_policy` made.
+pub fn policy() -> Policy [mutate]
+    pol
+
+// The header size the policy holds.
+pub fn policy_header_bytes() -> Int [mutate]
+    pol.header_bytes
+
+fn info_of<D: SlotDev[e] + ByteSource[f]>(dev: D, slot: Int) -> ImgInfo [mutate, e, f]
+    let i = bootslot.slot_info(dev, var pol, slot, false)
+    if not i.valid
+        return smpimg.no_image()
+    if slot == SLOT_A
+        return ImgInfo { valid: true, version: i.version, hash: i.hash, pending: false,
+                         confirmed: i.confirmed or not i.tried, permanent: false, active: true }
+    let failed = i.pending and i.tried and not i.confirmed
+    let marked = i.pending and not i.tried
+    ImgInfo { valid: not failed, version: i.version, hash: i.hash, pending: marked,
+              confirmed: i.confirmed, permanent: marked and i.confirmed, active: false }
+
+fn bytes_of<D: SlotDev[e] + ByteSource[f]>(dev: D, slot: Int) -> Int [e, f]
+    if slot == SLOT_A
+        let a: D = dev.slot_a()
+        return a.src_len()
+    let b: D = dev.slot_b()
+    b.src_len()
+
+fn accept_of<D: SlotDev[e] + ByteSource[f]>(dev: D, var head: ImgPage) -> Int [mutate, e, f]
+    let r = bootslot.accept_header(dev, var pol, var head)
+    if r == IMG_OK
+        return EOK
+    if r == IMG_UNSIGNED
+        return EACCESSDENIED
+    if r == IMG_BAD_SIZE
+        return ENOMEM
+    EINVAL
+
+fn begin_of<D: SlotDev[e] + ByteSource[f]>(dev: D) -> Int [mutate, e, f]
+    let r = bootslot.begin(dev, var pol)
+    if r == SLOT_OK
+        return EOK
+    if r == SLOT_BUSY
+        return EBADSTATE
+    if r == SLOT_NOT_STAGED
+        return EINVAL
+    EUNKNOWN
+
+fn holds_of<D: SlotDev[e] + ByteSource[f]>(dev: D, var buf: SmpBuf, from: Int,
+                                           n: Int) -> Bool [e, f]
+    let b: D = dev.slot_b()
+    for i in 0..n
+        if i < OFF_PENDING or i >= OFF_PENDING + 12
+            if b.src_at(i) != (buf[from + i] as Int)
+                return false
+    true
+
+fn resume_of<D: SlotDev[e] + ByteSource[f]>(dev: D) -> Int [mutate, e, f]
+    if bootslot.staged(dev, var pol) and not bootslot.is_pending(dev)
+        return bootslot.durable(dev, var pol)
+    0 - 1
+
+fn program_of<D: SlotDev[e] + ByteSource[f]>(dev: D, off: Int,
+                                             var page: ImgPage) -> Int [mutate, e, f]
+    let r = bootslot.program(dev, var pol, off, var page)
+    if r == SLOT_OK
+        return EOK
+    if r == SLOT_RANGE
+        return EINVAL
+    if r == SLOT_NOT_STAGED
+        return EBADSTATE
+    EUNKNOWN
+
+fn finish_of<D: SlotDev[e] + ByteSource[f]>(dev: D) -> Int [mutate, e, f]
+    let b: D = dev.slot_b()
+    if bootimg.check_hash(b)
+        return EOK
+    let _ = bootslot.abandon(dev, var pol)
+    ECORRUPT
+
+fn test_of<D: SlotDev[e] + ByteSource[f]>(dev: D) -> Int [mutate, e, f]
+    let r = bootslot.commit(dev, var pol)
+    if r == SLOT_OK
+        return EOK
+    if r == IMG_BAD_HASH
+        return ECORRUPT
+    if r == SLOT_FLASH
+        return EUNKNOWN
+    if bootslot.slot_info(dev, var pol, SLOT_B, false).valid
+        return EBADSTATE
+    ENOENT
+
+// Programs slot B's confirmed word, after its pending word.
+fn permanent_of<D: SlotDev[e] + ByteSource[f]>(dev: D) -> Int [mutate, e, f]
+    let rc = test_of(dev)
+    if rc != EOK
+        return rc
+    var w: Page = Vec.new()
+    for i in 0..4
+        let _ = w.push(((STATE_CONFIRMED >> (8 * i)) & 0xFF) as u8)
+    if dev.program(OFF_CONFIRMED, var w) != 0
+        return EUNKNOWN
+    EOK
+
+fn erase_of<D: SlotDev[e] + ByteSource[f]>(dev: D) -> Int [mutate, e, f]
+    if info_of(dev, SLOT_B).pending
+        return EBADSTATE
+    let r = bootslot.erase(dev, var pol)
+    if r == SLOT_OK
+        return EOK
+    if r == SLOT_BUSY
+        return EBADSTATE
+    EUNKNOWN
+
+// ── RAM slots ───────────────────────────────────────────────────────────
+
+// Slots in RAM, `bootram`'s.
+pub @value
+struct RamStore
+    dev: BootRam
+
+// The store over the slots `ram_slots` made.
+pub fn ram_store(dev: BootRam) -> RamStore
+    RamStore { dev: dev }
+
+// Programs slot A's confirmed word, as the application's `hal.boot.confirm`
+// does on a board.
+fn ram_confirm_running(dev: BootRam) -> Int [mutate]
+    if not info_of(dev.slot_a(), SLOT_A).valid
+        return ENOENT
+    for i in 0..4
+        bootram.poke(SLOT_A, OFF_CONFIRMED + i, (STATE_CONFIRMED >> (8 * i)) & 0xFF)
+    EOK
+
+impl ImageStore[mutate] for RamStore
+    fn info(self, slot: Int) -> ImgInfo [mutate]
+        info_of(self.dev, slot)
+
+    fn slot_bytes(self, slot: Int) -> Int [mutate]
+        bytes_of(self.dev, slot)
+
+    fn header_bytes(self) -> Int [mutate]
+        pol.header_bytes
+
+    fn accept(self, var head: ImgPage) -> Int [mutate]
+        accept_of(self.dev, var head)
+
+    fn held_version(self) -> Int [mutate]
+        bootslot.held_version(var pol)
+
+    fn held_bytes(self) -> Int [mutate]
+        bootimg.image_bytes(HeadSrc { base: 0, n: pol.header_bytes })
+
+    fn begin(self) -> Int [mutate]
+        begin_of(self.dev)
+
+    fn body_bytes(self) -> Int [mutate]
+        bootslot.staged_bytes(self.dev, var pol)
+
+    fn holds(self, var buf: SmpBuf, from: Int, n: Int) -> Bool [mutate]
+        holds_of(self.dev, var buf, from, n)
+
+    fn resume_at(self) -> Int [mutate]
+        resume_of(self.dev)
+
+    fn program(self, off: Int, var page: ImgPage) -> Int [mutate]
+        program_of(self.dev, off, var page)
+
+    fn finish(self) -> Int [mutate]
+        finish_of(self.dev)
+
+    fn test(self) -> Int [mutate]
+        test_of(self.dev)
+
+    fn confirm(self, staged: Bool) -> Int [mutate]
+        if staged
+            return permanent_of(self.dev)
+        ram_confirm_running(self.dev)
+
+    fn erase(self) -> Int [mutate]
+        erase_of(self.dev)
+
+// ── A board's slots ─────────────────────────────────────────────────────
+
+// The slots of the board's `[flash]` table, as `bootdev.slots` makes them:
+// `BoardStore { dev: bootdev.slots(...) }`.
+pub @value
+struct BoardStore
+    dev: BoardSlots
+
+// cov: skip — the board's flash driver and the core reading its memory; the device examples build it and the bench runs it
+impl ImageStore[hw, mutate] for BoardStore
+    fn info(self, slot: Int) -> ImgInfo [hw, mutate]
+        info_of(self.dev, slot)
+
+    fn slot_bytes(self, slot: Int) -> Int [hw, mutate]
+        bytes_of(self.dev, slot)
+
+    fn header_bytes(self) -> Int [hw, mutate]
+        pol.header_bytes
+
+    fn accept(self, var head: ImgPage) -> Int [hw, mutate]
+        accept_of(self.dev, var head)
+
+    fn held_version(self) -> Int [hw, mutate]
+        bootslot.held_version(var pol)
+
+    fn held_bytes(self) -> Int [hw, mutate]
+        bootimg.image_bytes(HeadSrc { base: 0, n: pol.header_bytes })
+
+    fn begin(self) -> Int [hw, mutate]
+        begin_of(self.dev)
+
+    fn body_bytes(self) -> Int [hw, mutate]
+        bootslot.staged_bytes(self.dev, var pol)
+
+    fn holds(self, var buf: SmpBuf, from: Int, n: Int) -> Bool [hw, mutate]
+        holds_of(self.dev, var buf, from, n)
+
+    fn resume_at(self) -> Int [hw, mutate]
+        resume_of(self.dev)
+
+    fn program(self, off: Int, var page: ImgPage) -> Int [hw, mutate]
+        program_of(self.dev, off, var page)
+
+    fn finish(self) -> Int [hw, mutate]
+        finish_of(self.dev)
+
+    fn test(self) -> Int [hw, mutate]
+        test_of(self.dev)
+
+    fn confirm(self, staged: Bool) -> Int [hw, mutate]
+        if staged
+            return permanent_of(self.dev)
+        if hal.boot.confirm() != 0
+            return EUNKNOWN
+        EOK
+
+    fn erase(self) -> Int [hw, mutate]
+        erase_of(self.dev)

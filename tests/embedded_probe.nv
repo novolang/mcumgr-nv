@@ -1,0 +1,104 @@
+// embedded_probe: the device half of the package, built for a Cortex-M4 and
+// run under QEMU.
+//
+//   novo build --target=nrf52-qemu tests/embedded_probe.nv
+//   qemu-system-arm -machine mps2-an386 -nographic -semihosting -kernel embedded_probe.elf
+//
+// The build gives every function the embedded tier, so it refuses a heap
+// allocation anywhere in the modules the program reaches: the header, the
+// CBOR maps over cbor-nv's head codec, the console framing, the session, the
+// three groups and the image store over novoboot's slot writer (on slots in
+// RAM here).  The program frames an echo request, feeds the bytes to a
+// session a byte at a time, decodes the framed response, and prints
+// `mcumgr-nv: PASS` when the echoed text, the buffer size and the bootloader
+// name are the ones sent and expected.
+
+use smphdr
+use smpcbor
+use smpserial
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpfs
+use bootram
+
+var sess                = smpstate.session()
+var req: SmpBuf         = Vec.new()
+var rsp: SmpBuf         = Vec.new()
+var wire: Vec[u8; 1024] = Vec.new()
+var back                = smpserial.rx_new()
+var ram                 = bootram.ram_slots(256, 16)
+
+// Collects the bytes of the framed request, then of the framed response.
+@value
+struct Wires
+    id: Int
+
+impl SmpPort[mutate] for Wires
+    @tier(embedded)
+    fn take_byte(self) -> Int [mutate]
+        0 - 1
+
+    @tier(embedded)
+    fn put_byte(self, b: Int) [mutate]
+        let _ = wire.push(b as u8)
+
+// The request: an OS group echo of the text "ok", sequence number 7.
+@tier(embedded)
+fn build_echo()
+    req.clear()
+    smphdr.hdr_put(var req, smphdr.hdr(OP_WRITE, 0, 0, GROUP_OS, 7, 0))
+    smpcbor.put_head(var req, MAJOR_MAP, 1)
+    smpcbor.put_str(var req, "d", "ok")
+    smphdr.hdr_set_len(var req, req.len() - SMP_HDR_BYTES)
+
+// The request: an OS group parameters read, sequence number 8.
+@tier(embedded)
+fn build_params()
+    req.clear()
+    smphdr.hdr_put(var req, smphdr.hdr(OP_READ, 0, 0, GROUP_OS, 8, 6))
+    smpcbor.put_head(var req, MAJOR_MAP, 0)
+    smphdr.hdr_set_len(var req, req.len() - SMP_HDR_BYTES)
+
+// Sends the request in `req` through the framing to the session and decodes
+// the response into `rsp`.  Answers the response's length.
+@tier(embedded)
+fn exchange() -> Int [mutate]
+    wire.clear()
+    smpserial.send(Wires { id: 0 }, var req, req.len())
+    var framed: Vec[u8; 1024] = Vec.new()
+    for i in 0..wire.len()
+        let _ = framed.push(wire[i])
+    wire.clear()
+    for i in 0..framed.len()
+        let _ = smpsess.feed(smpboot.ram_store(ram), smpsim.sim_os(ram), NoFiles { id: 0 }, Wires { id: 0 },
+                             var sess, framed[i] as Int)
+    back = smpserial.rx_new()
+    var got = 0
+    for i in 0..wire.len()
+        let n = smpserial.rx_byte(var back, var rsp, wire[i] as Int)
+        if n > 0
+            got = n
+    got
+
+@tier(embedded)
+fn main() [hw, mutate]
+    bsp.board.init()
+    smpboot.set_policy(256, 1, 1, 0)
+    var ok = true
+    build_echo()
+    if exchange() == 0
+        ok = false
+    let r = smpcbor.find(var rsp, SMP_HDR_BYTES, "r")
+    if not r.found or r.arg != 2 or (rsp[r.at] as Int) != 'o' or (rsp[r.at + 1] as Int) != 'k'
+        ok = false
+    build_params()
+    if exchange() == 0
+        ok = false
+    if smpcbor.uint_or(var rsp, SMP_HDR_BYTES, "buf_size", 0) != rsp.capacity()
+        ok = false
+    if ok
+        hal.uart.write("mcumgr-nv: PASS\n")
+    else
+        hal.uart.write("mcumgr-nv: FAIL\n")

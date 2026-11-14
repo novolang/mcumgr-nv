@@ -1,0 +1,68 @@
+// smpsim: the bootloader's start-up on RAM slots, for a host server.
+//
+// A device that is sent a reset request resets, and novoboot starts: it reads
+// both slots, applies the A/B rule of abrule.nv and moves the images.  A host
+// server has no bootloader to run, so `restart` does what the rule says to do
+// with the two slots of a `BootRam`: it swaps the slots when the rule says to
+// swap, and programs the tried word of the image that starts on trial.  It
+// does not run a watchdog, so an image that never confirms stays tried until
+// the next restart, when the rule reverts it.
+//
+// `SimOs` is an `OsInfo` whose reset is `restart`.
+
+use bootimg
+use bootslot
+use bootram
+use abrule
+use smpos
+use smpboot
+
+// What the bootloader reads from slot `slot` of the slots made by `ram_slots`.
+fn state_of(dev: BootRam, slot: Int) -> SlotState [mutate]
+    var v = dev.slot_a()
+    if slot == bootslot.SLOT_B
+        v = dev.slot_b()
+    SlotState { valid: bootimg.check_slot(v, v.src_len(), smpboot.policy()) == IMG_OK,
+                pending: bootimg.is_pending(v), tried: bootimg.is_tried(v),
+                confirmed: bootimg.is_confirmed(v) }
+
+// Exchanges the bytes of the two slots.
+fn swap_slots(dev: BootRam) [mutate]
+    for i in 0..dev.bytes
+        let a = bootram.peek(SLOT_A, i)
+        bootram.poke(SLOT_A, i, bootram.peek(SLOT_B, i))
+        bootram.poke(SLOT_B, i, a)
+
+// Programs slot A's tried word.
+fn mark_tried(dev: BootRam) [mutate]
+    for i in 0..4
+        bootram.poke(SLOT_A, OFF_TRIED + i, (STATE_TRIED >> (8 * i)) & 0xFF)
+
+// Starts as the bootloader does from the state the two slots are in.  Answers
+// the rule's action, `abrule.ACT_*`.
+pub fn restart(dev: BootRam) -> Int [mutate]
+    let act = abrule.decide(state_of(dev, SLOT_A), state_of(dev, SLOT_B))
+    if act == ACT_SWAP_TRIAL or act == ACT_RESTORE
+        swap_slots(dev)
+        mark_tried(dev)
+    else if act == ACT_REVERT
+        swap_slots(dev)
+    else if act == ACT_TRIAL
+        mark_tried(dev)
+    act
+
+// The OS group over RAM slots.
+pub @value
+struct SimOs
+    dev: BootRam
+
+// An `OsInfo` that restarts `dev` on reset.
+pub fn sim_os(dev: BootRam) -> SimOs
+    SimOs { dev: dev }
+
+impl OsInfo[mutate] for SimOs
+    fn reset(self) [mutate]
+        let _ = restart(self.dev)
+
+    fn bootloader(self) -> Str [mutate]
+        "novoboot"

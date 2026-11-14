@@ -1,0 +1,38 @@
+// smpbudget: the RAM a session and the RAM file store add up to.
+//
+// The keys of this package's configuration (`mcumgr_nv.CONFIG`, schema in
+// novo.toml) name the sizes of the buffers a session holds.  This module adds
+// the storage of those buffers up and stops the build when the sum differs
+// from `mcumgr_nv.CONFIG.budget_bytes()`, the total the `bytes_expr` and
+// `bytes` fields of the schema give (`novo config explain` prints it).
+//
+// A session holds the buffer a request is reassembled in and the buffer a
+// response is written to, `smp_buf_bytes` each, the page an upload gathers
+// (512 bytes) and the line buffer of the serial receiver (128 bytes).  The
+// RAM file store holds a file of `max_file_bytes`.  The counts are payload
+// bytes: the length word of each buffer and the other fields of the session
+// are not in them.
+
+use mcumgr_nv.CONFIG
+
+// The page of an upload, and the line buffer of the receiver.
+const PAGE_BYTES_HELD = 512
+const LINE_BYTES_HELD = 128
+
+// The storage of the session's buffers.
+pub @tier(embedded)
+const fn session_bytes() -> Int
+    mcumgr_nv.CONFIG.SMP_BUF_BYTES * 2 + PAGE_BYTES_HELD + LINE_BYTES_HELD
+
+// The storage of every key of the schema, in bytes.
+pub @tier(embedded)
+const fn total_bytes() -> Int
+    session_bytes() + mcumgr_nv.CONFIG.MAX_FILE_BYTES
+
+assert_const(total_bytes() == mcumgr_nv.CONFIG.budget_bytes(),
+    "mcumgr-nv: smpbudget.nv and the bytes_expr fields of novo.toml disagree on the storage total: correct the size rule in one of them (`novo config explain` prints the schema's rows)")
+// A download response carries a chunk and the keys around it.
+assert_const(mcumgr_nv.CONFIG.CHUNK_BYTES + 64 <= mcumgr_nv.CONFIG.SMP_BUF_BYTES,
+    "mcumgr-nv: chunk_bytes and the keys of a download response must fit smp_buf_bytes")
+// An upload request carries the 512-byte header or page in pieces; a buffer smaller than 128 bytes cannot hold a request with its keys.
+assert_const(mcumgr_nv.CONFIG.SMP_BUF_BYTES >= 128, "mcumgr-nv: smp_buf_bytes must be at least 128")

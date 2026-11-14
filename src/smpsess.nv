@@ -1,0 +1,65 @@
+// smpsess: one request in, one response out.
+//
+// `handle` reads the request that is whole in `s.rx`, finds the group, and
+// writes the response into `s.tx`.  A request is dropped, with no answer,
+// when it has no header to answer: nothing says which sequence number to
+// repeat.  A request whose body is not a definite CBOR map of text keys
+// with scalar and string values is answered EINVAL, and a group the server
+// does not have is answered ENOTSUP.
+//
+// `feed` is the serial loop's body: it hands one byte from a port to the
+// receiver and, when the byte completes a request, answers it on the same
+// port.  A reset request resets after its response is written.
+//
+// The three stores are the device's: an `ImageStore`, an `OsInfo` and a
+// `FileStore`.  Nothing here allocates.
+
+use smphdr
+use smpcbor
+use smprsp
+use smpserial
+use smpstate
+use smpimg
+use smpos
+use smpfs
+
+// The response to the `n`-byte request in `s.rx`, written to `s.tx`.  Answers
+// the length of the response, 0 when there is none.
+pub fn handle<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, files: F, var s: Smp,
+                                                               n: Int) -> Int [mutate, e, f, g]
+    let h = smphdr.hdr_read(var s.rx)
+    if not h.ok
+        s.errors = s.errors + 1
+        return 0
+    s.requests = s.requests + 1
+    if h.len != n - SMP_HDR_BYTES
+        s.errors = s.errors + 1
+        return smprsp.error(var s.tx, h, false, EINVAL)
+    if h.len == 0 and n < s.rx.capacity()
+        let _ = s.rx.push(0xA0 as u8)
+    else if smpcbor.check_map(var s.rx, SMP_HDR_BYTES, s.rx.len()) < 0
+        s.errors = s.errors + 1
+        return smprsp.error(var s.tx, h, false, EINVAL)
+    if h.group == GROUP_OS
+        return smpos.handle(os, var s, h)
+    if h.group == GROUP_IMAGE
+        return smpimg.handle(img, var s, h)
+    if h.group == GROUP_FS
+        return smpfs.handle(files, var s, h)
+    smprsp.error(var s.tx, h, false, ENOTSUP)
+
+// Hands the byte `b` of the line to the session.  Answers true when the byte
+// completed a request, which has then been answered on `port`.
+pub fn feed<S: ImageStore[e], O: OsInfo[f], F: FileStore[g], P: SmpPort[k]>(img: S, os: O, files: F,
+                                                                            port: P, var s: Smp,
+                                                                            b: Int) -> Bool [mutate, e, f, g, k]
+    let n = smpserial.rx_byte(var s.link, var s.rx, b)
+    if n == 0
+        return false
+    let m = handle(img, os, files, var s, n)
+    if m > 0
+        smpserial.send(port, var s.tx, m)
+    if s.reset_after
+        s.reset_after = false
+        os.reset()
+    true

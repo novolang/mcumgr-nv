@@ -1,0 +1,77 @@
+// smpram: a file store that keeps one file in RAM.
+//
+// `RamFile` is a `FileStore` for a device that has no file system, for a
+// host server and for the tests of the file group.  It holds a single file:
+// a name of at most 64 bytes and a body of at most `max_file_bytes` octets,
+// both in static storage.  A write at offset 0 starts a file, a write at the
+// offset where the last one ended adds to it, and the file can be read once
+// all `len` octets have arrived.  A file longer than the store takes is
+// refused with EMSGSIZE before anything is changed.
+
+use mcumgr_nv.CONFIG
+use smphdr
+use smpfs
+
+// The longest name the store holds.
+pub const NAME_BYTES = 64
+
+var held_name: Vec[u8; 64]                              = Vec.new()
+var held_body: Vec[u8; mcumgr_nv.CONFIG.MAX_FILE_BYTES] = Vec.new()
+var held_total                                          = 0
+var held_whole                                          = false
+
+// The store.
+pub @value
+struct RamFile
+    id: Int
+
+// An empty store.
+pub fn ram_file() -> RamFile [mutate]
+    held_name.clear()
+    held_body.clear()
+    held_total = 0
+    held_whole = false
+    RamFile { id: 0 }
+
+// Whether the name in the request is the held file's.
+fn is_held(var b: SmpBuf, nm: Span) -> Bool [mutate]
+    if held_name.len() != nm.n
+        return false
+    for i in 0..nm.n
+        if held_name[i] != b[nm.at + i]
+            return false
+    true
+
+impl FileStore[mutate] for RamFile
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [mutate]
+        if held_whole and is_held(var b, name)
+            return held_body.len()
+        0 - 1
+
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [mutate]
+        if not held_whole or not is_held(var b, name)
+            return ENOENT
+        if off < 0 or n < 0 or off + n > held_body.len()
+            return EINVAL
+        for i in 0..n
+            let _ = out.push(held_body[off + i])
+        EOK
+
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [mutate]
+        if off == 0
+            if total > held_body.capacity() or name.n > NAME_BYTES
+                return EMSGSIZE
+            held_name.clear()
+            for i in 0..name.n
+                let _ = held_name.push(b[name.at + i])
+            held_body.clear()
+            held_total = total
+            held_whole = false
+        else if not is_held(var b, name) or off != held_body.len() or held_whole
+            return EINVAL
+        if held_body.len() + data.n > held_total
+            return EINVAL
+        for i in 0..data.n
+            let _ = held_body.push(b[data.at + i])
+        held_whole = held_body.len() == held_total
+        EOK

@@ -1,0 +1,37 @@
+// size_writer: the image store over the slot writer, called from a loop, and
+// no SMP code.
+//
+//   novo build --target=<board> --role=application examples/size_writer.nv
+//
+// The size report compares a device program with this one to name the part of
+// its size that is the protocol: the header, the maps, the framing, the
+// session and the groups, as against the slot writer, the hash and the
+// board's flash driver, which any update through novoboot needs.
+
+use bootdev
+use smphdr
+use smpstate
+use smpboot
+
+var page: ImgPage = Vec.new()
+var buf: SmpBuf   = Vec.new()
+
+@tier(embedded)
+fn main() [hw, mutate]
+    bsp.board.init()
+    smpboot.set_policy(bsp.board.flash_header_bytes(), bsp.board.flash_chip_id(),
+                       bsp.board.flash_board_id(), bsp.board.flash_signing_required())
+    let slots = bootdev.slots(bsp.board.flash_slot_a_start(), bsp.board.flash_slot_a_bytes(),
+                              bsp.board.flash_slot_b_start(), bsp.board.flash_slot_b_bytes())
+    let img = BoardStore { dev: slots }
+    var n = 0
+    while true
+        hal.watchdog.feed()
+        let a = img.info(0)
+        let b = img.info(1)
+        n = n + a.version + b.version + img.slot_bytes(0) + img.header_bytes()
+        n = n + img.held_version() + img.held_bytes() + img.accept(var page)
+        n = n + img.begin() + img.body_bytes() + img.resume_at() + img.program(n, var page)
+        n = n + img.finish() + img.test() + img.confirm(n > 5) + img.erase()
+        if img.holds(var buf, 0, 4)
+            hal.uart.write("x")

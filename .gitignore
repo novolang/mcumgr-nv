@@ -1,0 +1,6 @@
+_novo/
+/mcumgr-nv
+/host_server
+novo.lock
+*.elf
+*.img

@@ -1,0 +1,329 @@
+// smpserial: the console framing of SMP over a serial line.
+//
+// Zephyr's SMP transport page describes the framing.  A packet, the SMP
+// header and body, is sent as lines of text.  The first line starts with
+// the two bytes 0x06 0x09 and the lines after it with 0x04 0x14.  The rest
+// of a line is base64, and a line ends with a newline.  A line, prefix and
+// newline included, is at most 127 bytes, so it carries at most 124 base64
+// characters, which are 93 bytes of the packet.  Each line is base64 on its
+// own, with its own padding.
+//
+// The stream of bytes that is encoded is the length, the packet and the
+// check, in this order:
+//
+//   2 bytes   the length of the packet plus 2, big-endian
+//   n bytes   the packet
+//   2 bytes   CRC-16 of the packet, big-endian
+//
+// The CRC-16 has the polynomial 0x1021 and the initial value 0, and it is
+// computed over the packet alone.  A receiver that runs it over the packet
+// and the two check bytes gets 0.  The end of a packet is the length the
+// first line announced; no line is marked as the last.  Text on the line
+// that does not start with either prefix, such as log output, is ignored.
+//
+// `SerialRx` takes the bytes of the line one at a time and holds one packet
+// at a time.  A line that does not decode, a packet that does not fit the
+// buffer and a packet whose check fails are dropped and counted.  `send`
+// writes a packet to a port.  Nothing here allocates.
+
+use smphdr
+
+// What a serial line is: the effects of the port name the cost of its bytes.
+// `take_byte` answers the next byte, 0 to 255, or -1 at once when none is
+// waiting.
+pub trait SmpPort[e]
+    fn take_byte(self) -> Int [e]
+    fn put_byte(self, b: Int) [e]
+
+// The base64 characters a line carries at most.
+pub const LINE_CHARS = 124
+// The bytes of a packet the characters of a line stand for.
+pub const LINE_BYTES = 93
+
+// The first byte of the prefix of an initial line.
+pub const INITIAL_0 = 6
+// The second byte of the prefix of an initial line.
+pub const INITIAL_1 = 9
+// The first byte of the prefix of a later line.
+pub const CONTINUE_0 = 4
+// The second byte of the prefix of a later line.
+pub const CONTINUE_1 = 20
+
+// The check value of a packet is accumulated a byte at a time.  The start of
+// a check.
+pub @tier(embedded)
+fn crc16_start() -> Int
+    0
+
+// The check after one more byte.
+pub @tier(embedded)
+fn crc16_step(crc: Int, b: Int) -> Int
+    var c = (crc ^ ((b & 0xFF) << 8)) & 0xFFFF
+    for _i in 0..8
+        if (c & 0x8000) != 0
+            c = ((c << 1) ^ 0x1021) & 0xFFFF
+        else
+            c = (c << 1) & 0xFFFF
+    c
+
+// The check of the first `n` bytes of `b`.
+pub @tier(embedded)
+fn crc16_of(var b: SmpBuf, n: Int) -> Int
+    var c = crc16_start()
+    for i in 0..n
+        c = crc16_step(c, b[i] as Int)
+    c
+
+// The value of a base64 character, -1 for a character outside the alphabet
+// and -2 for the padding character.
+@tier(embedded)
+fn b64_value(c: Int) -> Int
+    if c >= 'A' and c <= 'Z'
+        return c - 'A'
+    if c >= 'a' and c <= 'z'
+        return c - 'a' + 26
+    if c >= '0' and c <= '9'
+        return c - '0' + 52
+    if c == '+'
+        return 62
+    if c == '/'
+        return 63
+    if c == '='
+        return 0 - 2
+    0 - 1
+
+// The base64 character of the value `v`, 0 to 63.
+@tier(embedded)
+fn b64_char(v: Int) -> Int
+    if v < 26
+        return 'A' + v
+    if v < 52
+        return 'a' + v - 26
+    if v < 62
+        return '0' + v - 52
+    if v == 62
+        return '+'
+    '/'
+
+// A receiver.  `line` holds the characters of the line being read, `state`
+// where the prefix has got to (0 none, 1 after 0x06, 2 after 0x04, 3 in the
+// body of an initial line, 4 in the body of a later line), `expect` the
+// bytes the packet announced (the packet and its check), `got` how many have
+// arrived, and `live` whether a packet is being gathered.
+pub @value
+struct SerialRx
+    line: Vec[u8; 128]
+    state: Int
+    overflow: Bool
+    expect: Int
+    got: Int
+    live: Bool
+    packets: Int
+    dropped: Int
+    bad_checks: Int
+
+// A receiver waiting for the first byte of a line.
+pub @tier(embedded)
+fn rx_new() -> SerialRx
+    SerialRx { line: Vec.new(), state: 0, overflow: false, expect: 0, got: 0, live: false,
+               packets: 0, dropped: 0, bad_checks: 0 }
+
+// Gives up the packet being gathered.
+@tier(embedded)
+fn abandon(var rx: SerialRx, var pkt: SmpBuf)
+    if rx.live
+        rx.dropped = rx.dropped + 1
+    rx.live = false
+    rx.expect = 0
+    rx.got = 0
+    pkt.clear()
+
+// Takes one decoded byte of a line: the first two bytes of an initial line
+// are the length, every other byte belongs to the packet.  `at` is the
+// byte's index in the line's decoded bytes and `initial` whether the line is
+// an initial one.
+@tier(embedded)
+fn absorb(var rx: SerialRx, var pkt: SmpBuf, at: Int, initial: Bool, b: Int)
+    if initial and at == 0
+        rx.expect = b << 8
+        return
+    if initial and at == 1
+        rx.expect = rx.expect + b
+        return
+    if not rx.live
+        return
+    if rx.got >= rx.expect
+        rx.live = false
+        rx.dropped = rx.dropped + 1
+        return
+    match pkt.push(b as u8)
+        Ok(_)  =>
+            rx.got = rx.got + 1
+        Err(_) =>
+            rx.live = false
+            rx.dropped = rx.dropped + 1
+
+// Decodes the characters of the finished line into bytes and absorbs them.
+// A line that is not base64 ends the packet in progress.
+@tier(embedded)
+fn decode_line(var rx: SerialRx, var pkt: SmpBuf, initial: Bool)
+    let n = rx.line.len()
+    if n % 4 != 0 or n == 0
+        abandon(var rx, var pkt)
+        return
+    var at = 0
+    for g in 0..n / 4
+        let v0 = b64_value(rx.line[4 * g] as Int)
+        let v1 = b64_value(rx.line[4 * g + 1] as Int)
+        let v2 = b64_value(rx.line[4 * g + 2] as Int)
+        let v3 = b64_value(rx.line[4 * g + 3] as Int)
+        if v0 < 0 or v1 < 0 or v2 == 0 - 1 or v3 == 0 - 1 or v2 == 0 - 2 and v3 != 0 - 2
+                or (v2 == 0 - 2 or v3 == 0 - 2) and g != n / 4 - 1
+            abandon(var rx, var pkt)
+            return
+        absorb(var rx, var pkt, at, initial, ((v0 << 2) | (v1 >> 4)) & 0xFF)
+        at = at + 1
+        if v2 >= 0
+            absorb(var rx, var pkt, at, initial, ((v1 << 4) | (v2 >> 2)) & 0xFF)
+            at = at + 1
+        if v3 >= 0
+            absorb(var rx, var pkt, at, initial, ((v2 << 6) | v3) & 0xFF)
+            at = at + 1
+
+// The packet in `pkt` has all its bytes: checks it and answers its length
+// without the check bytes, or 0 when the check fails.
+@tier(embedded)
+fn finish(var rx: SerialRx, var pkt: SmpBuf) -> Int
+    rx.live = false
+    if rx.expect < 2 + SMP_HDR_BYTES or pkt.len() != rx.expect
+        rx.dropped = rx.dropped + 1
+        pkt.clear()
+        return 0
+    if crc16_of(var pkt, rx.expect) != 0
+        rx.bad_checks = rx.bad_checks + 1
+        rx.dropped = rx.dropped + 1
+        pkt.clear()
+        return 0
+    let _ = pkt.pop()
+    let _ = pkt.pop()
+    rx.packets = rx.packets + 1
+    pkt.len()
+
+// The body of an initial line (state 3) or of a later one (state 4) has
+// ended.  Answers the length of the packet it completed, else 0.
+@tier(embedded)
+fn end_of_line(var rx: SerialRx, var pkt: SmpBuf) -> Int
+    let initial = rx.state == 3
+    rx.state = 0
+    if rx.overflow
+        abandon(var rx, var pkt)
+        return 0
+    if initial
+        abandon(var rx, var pkt)
+        rx.live = true
+    else if not rx.live
+        return 0
+    decode_line(var rx, var pkt, initial)
+    if rx.live and rx.got == rx.expect
+        return finish(var rx, var pkt)
+    0
+
+// Feeds one byte of the line.  Answers the length of a packet that is
+// complete in `pkt`, else 0.  The packet stays in `pkt` until the next byte
+// of a new packet arrives.
+pub @tier(embedded)
+fn rx_byte(var rx: SerialRx, var pkt: SmpBuf, b: Int) -> Int
+    if rx.state == 0 or rx.state == 1 or rx.state == 2
+        if b == INITIAL_0
+            rx.state = 1
+        else if b == CONTINUE_0
+            rx.state = 2
+        else if rx.state == 1 and b == INITIAL_1
+            rx.state = 3
+            rx.line.clear()
+            rx.overflow = false
+        else if rx.state == 2 and b == CONTINUE_1
+            rx.state = 4
+            rx.line.clear()
+            rx.overflow = false
+        else
+            rx.state = 0
+        return 0
+    if b == 10 or b == 13
+        return end_of_line(var rx, var pkt)
+    if b == INITIAL_0
+        rx.state = 1
+        return 0
+    if b == CONTINUE_0
+        rx.state = 2
+        return 0
+    match rx.line.push(b as u8)
+        Ok(_)  => ()
+        Err(_) =>
+            rx.overflow = true
+    0
+
+// ── Sending ─────────────────────────────────────────────────────────────
+
+// Byte `i` of the stream that is encoded: the length, the first `n` bytes of
+// `tx` and the check `crc`.
+@tier(embedded)
+fn stream_byte(var tx: SmpBuf, n: Int, crc: Int, i: Int) -> Int
+    if i == 0
+        return ((n + 2) >> 8) & 0xFF
+    if i == 1
+        return (n + 2) & 0xFF
+    if i < n + 2
+        return tx[i - 2] as Int
+    if i == n + 2
+        return (crc >> 8) & 0xFF
+    crc & 0xFF
+
+// Writes the base64 characters of the stream bytes from `from` up to (not
+// including) `to`.
+@tier(embedded)
+fn put_chars<P: SmpPort[e]>(port: P, var tx: SmpBuf, n: Int, crc: Int, from: Int, to: Int) [e]
+    var i = from
+    for _g in 0..LINE_BYTES / 3 + 1
+        if i < to
+            let b0 = stream_byte(var tx, n, crc, i)
+            var b1 = 0
+            var b2 = 0
+            if i + 1 < to
+                b1 = stream_byte(var tx, n, crc, i + 1)
+            if i + 2 < to
+                b2 = stream_byte(var tx, n, crc, i + 2)
+            port.put_byte(b64_char(b0 >> 2))
+            port.put_byte(b64_char(((b0 & 3) << 4) | (b1 >> 4)))
+            if i + 1 < to
+                port.put_byte(b64_char(((b1 & 15) << 2) | (b2 >> 6)))
+            else
+                port.put_byte('=')
+            if i + 2 < to
+                port.put_byte(b64_char(b2 & 63))
+            else
+                port.put_byte('=')
+            i = i + 3
+
+// Writes the first `n` bytes of `tx` as lines to `port`.
+pub @tier(embedded)
+fn send<P: SmpPort[e]>(port: P, var tx: SmpBuf, n: Int) [e]
+    let crc = crc16_of(var tx, n)
+    let total = n + 4
+    var from = 0
+    var first = true
+    for _f in 0..total / LINE_BYTES + 1
+        if from < total
+            var to = from + LINE_BYTES
+            if to > total
+                to = total
+            if first
+                port.put_byte(INITIAL_0)
+                port.put_byte(INITIAL_1)
+            else
+                port.put_byte(CONTINUE_0)
+                port.put_byte(CONTINUE_1)
+            put_chars(port, var tx, n, crc, from, to)
+            port.put_byte(10)
+            first = false
+            from = to
