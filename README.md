@@ -284,8 +284,7 @@ the first board and 17.6 KB and 792 bytes on the second.
 
 ## Development
 
-The package depends on novoboot by a path, `../../novo/orbit/novoboot`, while
-the two are developed together; a release replaces the path with a version.
+The package depends on novoboot 0.2.1 or a later 0.2 release, from the registry.
 Build the host server and the command, and run the suites and the coverage:
 
 ```bash

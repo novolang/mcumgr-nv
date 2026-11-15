@@ -55,9 +55,10 @@ path = "examples/size_writer.nv"
 cbor-nv = "^0.1.0"
 
 # The slot writer (bootslot.nv), the NOVB header's checks (bootimg.nv) and
-# the RAM slots a suite cuts the power of (bootram.nv).  By path while the
-# two packages are developed together; a published release names a version.
-novoboot = { path = "../../novo/orbit/novoboot" }
+# the RAM slots a suite cuts the power of (bootram.nv).  From 0.2.1, the
+# release that has `bootslot.whole`, the swap that leaves no marks and the
+# `accept_header` of a header of more than one page.
+novoboot = "^0.2.1"
 
 # Package configuration (docs/config.md).  The three keys size the buffers of a
 # session; smpbudget.nv adds them up and holds the sum to the total that
