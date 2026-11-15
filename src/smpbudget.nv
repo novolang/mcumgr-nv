@@ -1,4 +1,4 @@
-// smpbudget: the RAM a session and the RAM file store add up to.
+// smpbudget: the RAM a session and the RAM file store (or the gather buffer of the novofs store) add up to.
 //
 // The keys of this package's configuration (`mcumgr_nv.CONFIG`, schema in
 // novo.toml) name the sizes of the buffers a session holds.  This module adds

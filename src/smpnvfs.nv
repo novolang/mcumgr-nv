@@ -1,0 +1,276 @@
+// smpnvfs: the file group over a mounted novofs volume.
+//
+// `NvfsFiles` is a `FileStore` for a device that keeps its files in a novofs
+// volume.  A download reads the file with `file_read_at` in pieces of at most
+// 512 bytes, and the length is the volume's `file_size`.  The volume has no
+// write at an offset, so an upload is gathered in RAM, in a buffer of
+// `max_file_bytes` octets, and written with one `file_write` when the last
+// chunk has arrived: a file that the client cuts short leaves the volume as
+// it was, and a file larger than the buffer is refused with EMSGSIZE at its
+// first chunk, before anything is held or written.
+//
+// A path is a text string in the volume, so the name in the request is made
+// into one for each call.  The volume is the program's own, mounted before
+// the server starts; the program that replaces the volume's contents with a
+// data image (smpdata.nv) says through `hold` that the volume is away for as
+// long as the write takes, and every request of the file group is then
+// refused with EBUSY for a write and ENOENT for a read.
+
+use mcumgr_nv.CONFIG
+use nvfs
+use smphdr
+use smphdr.{ Span }
+use smpfs
+
+// The longest path the store takes.
+pub const PATH_BYTES = 64
+
+var gather_name: Vec[u8; 64]                              = Vec.new()
+var gather_body: Vec[u8; mcumgr_nv.CONFIG.MAX_FILE_BYTES] = Vec.new()
+var gather_total                                          = 0
+var gather_live                                           = false
+var volume_away                                           = false
+
+// Says that the volume is away (`true`) or back.
+pub fn hold(away: Bool) [mutate]
+    volume_away = away
+    gather_live = false
+
+// Whether the volume is away.
+pub fn away() -> Bool [mutate]
+    volume_away
+
+// The bytes of the gathered file, as the source of its write.  The source holds a copy: a source is read through
+// a method that names no effect, and the gathered bytes are module storage.
+@value
+struct Gathered
+    body: Vec[u8; mcumgr_nv.CONFIG.MAX_FILE_BYTES]
+
+impl nvfs.ByteSrc for Gathered
+    fn src_len(self) -> Int
+        self.body.len()
+
+    fn src_at(self, i: Int) -> Int
+        self.body[i] as Int
+
+// The one-byte string of the printable ASCII byte `b`, 0x20 to 0x7E, as a literal (a constant in flash: no string is built
+// from a byte at the embedded tier, which has no `bytes` and no `str.from_char`).  Any other byte answers "".
+@tier(embedded)
+fn ascii(b: Int) -> Str
+    match b
+        32 => " "
+        33 => "!"
+        34 => "\""
+        35 => "#"
+        36 => "\$"
+        37 => "%"
+        38 => "&"
+        39 => "'"
+        40 => "("
+        41 => ")"
+        42 => "*"
+        43 => "+"
+        44 => ","
+        45 => "-"
+        46 => "."
+        47 => "/"
+        48 => "0"
+        49 => "1"
+        50 => "2"
+        51 => "3"
+        52 => "4"
+        53 => "5"
+        54 => "6"
+        55 => "7"
+        56 => "8"
+        57 => "9"
+        58 => ":"
+        59 => ";"
+        60 => "<"
+        61 => "="
+        62 => ">"
+        63 => "?"
+        64 => "@"
+        65 => "A"
+        66 => "B"
+        67 => "C"
+        68 => "D"
+        69 => "E"
+        70 => "F"
+        71 => "G"
+        72 => "H"
+        73 => "I"
+        74 => "J"
+        75 => "K"
+        76 => "L"
+        77 => "M"
+        78 => "N"
+        79 => "O"
+        80 => "P"
+        81 => "Q"
+        82 => "R"
+        83 => "S"
+        84 => "T"
+        85 => "U"
+        86 => "V"
+        87 => "W"
+        88 => "X"
+        89 => "Y"
+        90 => "Z"
+        91 => "["
+        92 => "\\"
+        93 => "]"
+        94 => "^"
+        95 => "_"
+        96 => "`"
+        97 => "a"
+        98 => "b"
+        99 => "c"
+        100 => "d"
+        101 => "e"
+        102 => "f"
+        103 => "g"
+        104 => "h"
+        105 => "i"
+        106 => "j"
+        107 => "k"
+        108 => "l"
+        109 => "m"
+        110 => "n"
+        111 => "o"
+        112 => "p"
+        113 => "q"
+        114 => "r"
+        115 => "s"
+        116 => "t"
+        117 => "u"
+        118 => "v"
+        119 => "w"
+        120 => "x"
+        121 => "y"
+        122 => "z"
+        123 => "{"
+        124 => "|"
+        125 => "}"
+        126 => "~"
+        // cov: skip — `is_path` has refused every other byte before a path is spelled; the arm keeps the match whole
+        _ => ""
+
+// Whether every byte of the name, a span of the request, is printable ASCII, which is what `path_of` can spell.
+@tier(embedded)
+fn is_path(var b: SmpBuf, name: Span) -> Bool
+    for i in 0..name.n
+        let c = b[name.at + i] as Int
+        if c < 0x20 or c > 0x7E
+            return false
+    true
+
+// The path of the name, a span of the request, as a string.  The string is allocated, in the arena on a board, inside a
+// `system` block as the bond store of orbit/noble-examples builds its paths, and the arena takes it back when the call
+// that used it returns.  The name is printable ASCII (`is_path`).
+@tier(embedded)
+fn path_of(var b: SmpBuf, name: Span) -> Str
+    system
+        var text = ""
+        for i in 0..name.n
+            text = text + ascii(b[name.at + i] as Int)
+        text
+
+// Whether the name in the request is the file being gathered.
+fn is_gathered(var b: SmpBuf, nm: Span) -> Bool
+    if gather_name.len() != nm.n
+        return false
+    for i in 0..nm.n
+        if gather_name[i] != b[nm.at + i]
+            return false
+    true
+
+// The code of a volume's answer, in the terms of SMP.
+fn code_of(e: nvfs.FsError) -> Int
+    match e
+        EOk => EOK
+        ENotFound => ENOENT
+        ENoSpace => ENOMEM
+        ENameTooLong => EINVAL
+        EIsDir => EINVAL
+        ENotDir => EINVAL
+        _ => EUNKNOWN
+
+// The length of the file `name` of the volume `vol`, -1 when there is none.
+pub fn size<V: FileSystem[e]>(vol: V, var b: SmpBuf, name: Span) -> Int [mutate, e]
+    if volume_away or not is_path(var b, name)
+        return 0 - 1
+    vol.file_size(path_of(var b, name))
+
+// Appends the `n` bytes at `off` of the file `name` to `out`.
+pub fn read<V: FileSystem[e]>(vol: V, var b: SmpBuf, name: Span, off: Int, n: Int,
+                               var out: SmpBuf) -> Int [mutate, e]
+    if volume_away or not is_path(var b, name)
+        return ENOENT
+    let p = path_of(var b, name)
+    let len = vol.file_size(p)
+    if len < 0
+        return ENOENT
+    if off < 0 or n < 0 or off + n > len
+        return EINVAL
+    var done = 0
+    // One read for each piece of at most 512 bytes.
+    for _k in 0..(n + nvfs.BUF_CAP - 1) / nvfs.BUF_CAP
+        var m = n - done
+        if m > nvfs.BUF_CAP
+            m = nvfs.BUF_CAP
+        var piece: nvfs.Buf = Vec.new()
+        let rc = vol.file_read_at(p, off + done, m, var piece)
+        if rc != EOk
+            return code_of(rc)
+        if piece.len() != m
+            // cov: skip — a volume that answers EOk to a read inside the file returns every byte asked for; the check keeps a short read from becoming a short download
+            return EUNKNOWN
+        for i in 0..m
+            let _ = out.push(piece[i])
+        done = done + m
+    EOK
+
+// Takes the bytes of `data`, a span of `b`, as the piece at `off` of the upload of `name`, whose whole length is
+// `total` when `off` is 0, and writes the file to `vol` when the last piece has arrived.
+pub fn write<V: FileSystem[e]>(vol: V, var b: SmpBuf, name: Span, off: Int, total: Int,
+                                data: Span) -> Int [mutate, e]
+    if volume_away
+        return EBUSY
+    if off == 0
+        if total > gather_body.capacity() or name.n > PATH_BYTES
+            return EMSGSIZE
+        if not is_path(var b, name)
+            return EINVAL
+        gather_name.clear()
+        for i in 0..name.n
+            let _ = gather_name.push(b[name.at + i])
+        gather_body.clear()
+        gather_total = total
+        gather_live = true
+    else if not gather_live or not is_gathered(var b, name) or off != gather_body.len()
+        return EINVAL
+    if gather_body.len() + data.n > gather_total
+        return EINVAL
+    for i in 0..data.n
+        let _ = gather_body.push(b[data.at + i])
+    if gather_body.len() == gather_total
+        gather_live = false
+        return code_of(vol.file_write(path_of(var b, name), Gathered { body: gather_body }))
+    EOK
+
+// A store over the volume `vol`, which the program mounted and keeps.  A program that replaces the volume (it
+// mounts it again after a data image) writes its own store, a `FileStore` whose three methods call `size`, `read`
+// and `write` with the volume it holds.
+pub struct NvfsFiles<V: FileSystem[e]>
+    vol: V
+
+impl FileStore[mutate, e] for NvfsFiles
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [mutate, e]
+        size(self.vol, var b, name)
+
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [mutate, e]
+        read(self.vol, var b, name, off, n, var out)
+
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [mutate, e]
+        write(self.vol, var b, name, off, total, data)

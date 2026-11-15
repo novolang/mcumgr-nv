@@ -9,9 +9,11 @@
 // CBOR maps over cbor-nv's head codec, the console framing, the session, the
 // three groups and the image store over novoboot's slot writer (on slots in
 // RAM here).  The program frames an echo request, feeds the bytes to a
-// session a byte at a time, decodes the framed response, and prints
-// `mcumgr-nv: PASS` when the echoed text, the buffer size and the bootloader
-// name are the ones sent and expected.
+// session a byte at a time, decodes the framed response, sends a data image
+// of two blocks of 256 bytes as image 1 and compares the two blocks it was
+// programmed into, and prints `mcumgr-nv: PASS` when the echoed text, the
+// buffer size, the bootloader name and the data image are the ones sent and
+// expected.
 
 use smphdr
 use smpcbor
@@ -21,7 +23,9 @@ use smpsess
 use smpboot
 use smpsim
 use smpfs
+use smpdata
 use bootram
+use crc
 
 var sess                = smpstate.session()
 var req: SmpBuf         = Vec.new()
@@ -29,6 +33,47 @@ var rsp: SmpBuf         = Vec.new()
 var wire: Vec[u8; 1024] = Vec.new()
 var back                = smpserial.rx_new()
 var ram                 = bootram.ram_slots(256, 16)
+
+// A data region of two blocks of 256 bytes, programmed in pages of 16, in RAM.
+var cells: Vec[u8; 512] = Vec.new()
+var image: Vec[u8; 512] = Vec.new()
+
+@value
+struct ProbeData
+    id: Int
+
+impl DataStore[mutate] for ProbeData
+    @tier(embedded)
+    fn block_bytes(self) -> Int [mutate]
+        256
+
+    @tier(embedded)
+    fn block_count(self) -> Int [mutate]
+        2
+
+    @tier(embedded)
+    fn page_bytes(self) -> Int [mutate]
+        16
+
+    @tier(embedded)
+    fn unmount(self) -> Bool [mutate]
+        true
+
+    @tier(embedded)
+    fn remount(self) [mutate]
+        ()
+
+    @tier(embedded)
+    fn erase(self, block: Int) -> Bool [mutate]
+        for i in 0..256
+            cells[block * 256 + i] = 0xFF as u8
+        true
+
+    @tier(embedded)
+    fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [mutate]
+        for i in 0..n
+            cells[block * 256 + off + i] = cells[block * 256 + off + i] & buf[from + i]
+        true
 
 // Collects the bytes of the framed request, then of the framed response.
 @value
@@ -82,6 +127,92 @@ fn exchange() -> Int [mutate]
             got = n
     got
 
+// Byte `i` of the superblock record: type 1, 32 bytes of payload, "NVFS", version 0x00010000, blocks of 256 bytes, 2
+// blocks, names of 64 bytes, inline files of 128 bytes.
+@tier(embedded)
+fn record_byte(i: Int) -> Int
+    if i == 0
+        return 1
+    if i == 2
+        return 32
+    if i == 4
+        return 'N' as Int
+    if i == 5
+        return 'V' as Int
+    if i == 6
+        return 'F' as Int
+    if i == 7
+        return 'S' as Int
+    if i == 10 or i == 13
+        return 1
+    if i == 16
+        return 2
+    if i == 20
+        return 64
+    if i == 24
+        return 128
+    0
+
+// The volume of the data region, as `novofs-tools mk` writes one for 2 blocks of 256 bytes: the revision word 1, and the
+// superblock record at byte 16, with its CRC-32C.
+@tier(embedded)
+fn build_image()
+    image.clear()
+    cells.clear()
+    for _i in 0..512
+        let _ = image.push(0xFF as u8)
+        let _ = cells.push(0 as u8)
+    image[0] = 1 as u8
+    image[1] = 0 as u8
+    image[2] = 0 as u8
+    image[3] = 0 as u8
+    var c = crc.crc32c_start()
+    for i in 0..36
+        image[16 + i] = record_byte(i) as u8
+        c = crc.crc32c_step(c, record_byte(i))
+    let sum = crc.crc32c_finish(c)
+    for k in 0..4
+        image[52 + k] = ((sum >> (8 * k)) & 0xFF) as u8
+
+// The request: the 256 bytes of the image from `off`, as image 1, sequence number 9.
+@tier(embedded)
+fn build_upload(off: Int)
+    req.clear()
+    smphdr.hdr_put(var req, smphdr.hdr(OP_WRITE, 0, 0, GROUP_IMAGE, 9, 1))
+    if off == 0
+        smpcbor.put_head(var req, MAJOR_MAP, 4)
+        smpcbor.put_uint(var req, "image", 1)
+        smpcbor.put_uint(var req, "len", 512)
+    else
+        smpcbor.put_head(var req, MAJOR_MAP, 3)
+        smpcbor.put_uint(var req, "image", 1)
+    smpcbor.put_uint(var req, "off", off)
+    smpcbor.put_text(var req, "data")
+    smpcbor.put_head(var req, MAJOR_BYTES, 256)
+    for i in 0..256
+        let _ = req.push(image[off + i])
+    smphdr.hdr_set_len(var req, req.len() - SMP_HDR_BYTES)
+
+// `exchange` for a session with the data region.
+@tier(embedded)
+fn exchange_data() -> Int [mutate]
+    wire.clear()
+    smpserial.send(Wires { id: 0 }, var req, req.len())
+    var framed: Vec[u8; 1024] = Vec.new()
+    for i in 0..wire.len()
+        let _ = framed.push(wire[i])
+    wire.clear()
+    for i in 0..framed.len()
+        let _ = smpsess.feed_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NoFiles { id: 0 }, ProbeData { id: 0 },
+                                  Wires { id: 0 }, var sess, framed[i] as Int)
+    back = smpserial.rx_new()
+    var got = 0
+    for i in 0..wire.len()
+        let n = smpserial.rx_byte(var back, var rsp, wire[i] as Int)
+        if n > 0
+            got = n
+    got
+
 @tier(embedded)
 fn main() [hw, mutate]
     bsp.board.init()
@@ -98,6 +229,18 @@ fn main() [hw, mutate]
         ok = false
     if smpcbor.uint_or(var rsp, SMP_HDR_BYTES, "buf_size", 0) != rsp.capacity()
         ok = false
+    build_image()
+    build_upload(0)
+    if exchange_data() == 0 or smpcbor.uint_or(var rsp, SMP_HDR_BYTES, "off", 0) != 256
+        ok = false
+    build_upload(256)
+    if exchange_data() == 0 or smpcbor.uint_or(var rsp, SMP_HDR_BYTES, "off", 0) != 512
+        ok = false
+    if not smpcbor.bool_or(var rsp, SMP_HDR_BYTES, "match", false)
+        ok = false
+    for i in 0..512
+        if cells[i] != image[i]
+            ok = false
     if ok
         hal.uart.write("mcumgr-nv: PASS\n")
     else

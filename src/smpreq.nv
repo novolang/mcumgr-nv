@@ -86,6 +86,12 @@ pub fn image_state(var b: SmpBuf, seq: Int, ver: Int, hash: Bytes, confirm: Bool
 @tier(app)
 pub fn image_upload(var b: SmpBuf, seq: Int, ver: Int, file: Bytes, off: Int, n: Int, sha: Bytes,
                     upgrade: Bool) -> Int
+    image_upload_to(var b, seq, ver, 0, file, off, n, sha, upgrade)
+
+// `image_upload` for the image `image`: 0 is the firmware, 1 the data region.
+@tier(app)
+pub fn image_upload_to(var b: SmpBuf, seq: Int, ver: Int, image: Int, file: Bytes, off: Int, n: Int, sha: Bytes,
+                       upgrade: Bool) -> Int
     start(var b, OP_WRITE, GROUP_IMAGE, 1, seq, ver)
     var pairs = 3
     if off == 0
@@ -95,7 +101,7 @@ pub fn image_upload(var b: SmpBuf, seq: Int, ver: Int, file: Bytes, off: Int, n:
         if upgrade
             pairs = pairs + 1
     smpcbor.put_head(var b, MAJOR_MAP, pairs)
-    smpcbor.put_uint(var b, "image", 0)
+    smpcbor.put_uint(var b, "image", image)
     smpcbor.put_uint(var b, "off", off)
     if off == 0
         smpcbor.put_uint(var b, "len", bytes.len(file))
@@ -137,6 +143,29 @@ pub fn fs_status(var b: SmpBuf, seq: Int, ver: Int, name: Str) -> Int
     smpcbor.put_head(var b, MAJOR_MAP, 1)
     smpcbor.put_str(var b, "name", name)
     close(var b)
+
+// A file hash request for the CRC-32 of `len` bytes of the file from `off`; `len` below 0 asks for the rest of the file.
+@tier(app)
+pub fn fs_hash(var b: SmpBuf, seq: Int, ver: Int, name: Str, kind: Str, off: Int, len: Int) -> Int
+    start(var b, OP_READ, GROUP_FS, 2, seq, ver)
+    var pairs = 2
+    if off > 0
+        pairs = pairs + 1
+    if len >= 0
+        pairs = pairs + 1
+    smpcbor.put_head(var b, MAJOR_MAP, pairs)
+    smpcbor.put_str(var b, "name", name)
+    smpcbor.put_str(var b, "type", kind)
+    if off > 0
+        smpcbor.put_uint(var b, "off", off)
+    if len >= 0
+        smpcbor.put_uint(var b, "len", len)
+    close(var b)
+
+// A file close request.
+@tier(app)
+pub fn fs_close(var b: SmpBuf, seq: Int, ver: Int) -> Int
+    plain(var b, OP_WRITE, GROUP_FS, 4, seq, ver)
 
 // ── Readings ────────────────────────────────────────────────────────────
 

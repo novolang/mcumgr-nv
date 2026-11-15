@@ -1,0 +1,313 @@
+// smpdata: the device's data region as image 1 of the image group.
+//
+// A client uploads, as image 1, the file `novofs-tools mk --target` wrote: the
+// bytes of the board's data region, block after block.  The server programs
+// them into the region and the program mounts the volume again.  Image 0 is
+// the firmware (smpimg.nv); image 1 has no hash, no version, no second copy
+// and no revert, so the image list does not show it and a state write that
+// names it answers ENOTSUP.  The slot information lists it, with the size of
+// the region, for a client that wants to know whether the file fits.
+//
+// What the server does with the upload:
+//
+//   1. The first request carries the length of the file, which must be the
+//      region's: `block_bytes` times `block_count` of the device.
+//   2. The first 128 bytes are held.  They hold block 0's revision word and
+//      the superblock record, and the server checks the record before it
+//      erases anything: a record of the superblock (type 1, 32 bytes, "NVFS",
+//      CRC-32C) in the first 128 bytes of block 0 whose block size and block
+//      count are the device's and which starts where the device's volume puts
+//      its records, `max(4, page)`.  An image that fails the check is refused
+//      with EINVAL and the region is untouched.  This is the check of the
+//      toolchain's `find_superblock` and `check_image` (compiler/lib/
+//      dataimage.ml) for an image whose superblock is in block 0, which every
+//      image `novofs-tools mk` writes has; an image whose superblock is in
+//      block 1 alone passes the toolchain's check and is refused here, since
+//      the server would have to hold block 0 whole to see block 1.
+//   3. The program must have unmounted the volume: the device's `unmount`
+//      answers true.  Otherwise the answer is EBUSY and nothing is touched.
+//   4. The server erases every block, then programs the file as it arrives,
+//      in pieces of at most 256 bytes that do not cross a block, leaving out
+//      the pieces that are all 0xFF.  The first 128 bytes of block 0 and the
+//      first page of block 1 wait in RAM until the rest is written.  Last
+//      come block 0's records after its first page, then block 1's first
+//      page, then block 0's first page, which holds the revision word.  A
+//      power cut before the end leaves block 0 without the word that seals it,
+//      so the volume is not there to mount; for an image whose block 1 is
+//      blank, which `mk` writes, `mount_with(dev, cfg, true)` then formats the
+//      region (the novofs rule for a pair of blocks that were never sealed).
+//   5. The device's `remount` is called when the upload ends, in success or in
+//      failure, after the last write.
+//
+// The RAM is the session's page (512 bytes, `ImgPage`): 128 bytes for block
+// 0's head, 64 for block 1's first page, 256 for the piece being gathered.
+// The request that completes the file is answered with `match`.
+
+use crc
+use smphdr
+use smpcbor
+use smprsp
+use smpstate
+
+// The bytes of the head held from block 0, and of the window held from block 1.
+const HEAD_BYTES = 128
+const SECOND_AT = 128
+const SECOND_BYTES = 64
+// Where the piece being gathered starts in the page, and how long it grows.
+const TAIL_AT = 192
+const TAIL_BYTES = 256
+
+// The reasons `check_head` gives, as bits of its answer.
+pub const HEAD_NO_SUPERBLOCK = 1
+pub const HEAD_BLOCK_SIZE = 2
+pub const HEAD_BLOCK_COUNT = 4
+pub const HEAD_RECORD_START = 8
+
+// What the group needs of the device's data region.  The geometry is that of
+// the filesystem's device: a block is an erase unit, a page the unit that
+// programs.
+pub trait DataStore[e]
+    // The bytes of a block, 0 when the device has no data region.
+    fn block_bytes(self) -> Int [e]
+    // The blocks of the region.
+    fn block_count(self) -> Int [e]
+    // The bytes of a page: 16, or the write unit of the flash when that is larger.
+    fn page_bytes(self) -> Int [e]
+    // Takes the volume away from the program: true when nothing is mounted any more.
+    fn unmount(self) -> Bool [e]
+    // Mounts the volume again.  Called when an upload that unmounted it ends.
+    fn remount(self) [e]
+    // Erases the block.  False when the flash refuses.
+    fn erase(self, block: Int) -> Bool [e]
+    // Programs the `n` bytes of `buf` from `from` at `off` of the block.  False when the flash refuses.
+    fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [e]
+
+// A device with no data region: image 1 answers ENOTSUP.
+pub @value
+struct NoData
+    id: Int
+
+impl DataStore[mutate] for NoData
+    fn block_bytes(self) -> Int [mutate]
+        0
+
+    fn block_count(self) -> Int [mutate]
+        0
+
+    fn page_bytes(self) -> Int [mutate]
+        0
+
+    fn unmount(self) -> Bool [mutate]
+        false
+
+    fn remount(self) [mutate]
+        ()
+
+    fn erase(self, block: Int) -> Bool [mutate]
+        false
+
+    fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [mutate]
+        false
+
+// ── The check of the first block ────────────────────────────────────────
+
+// The 32-bit little-endian word at `at` of the page.
+fn le32(var p: ImgPage, at: Int) -> Int
+    (p[at] as Int) | ((p[at + 1] as Int) << 8) | ((p[at + 2] as Int) << 16) | ((p[at + 3] as Int) << 24)
+
+// The CRC-32C of the `n` bytes at `at` of the page.
+fn crc_of(var p: ImgPage, at: Int, n: Int) -> Int
+    var c = crc.crc32c_start()
+    for i in 0..n
+        c = crc.crc32c_step(c, p[at + i] as Int)
+    crc.crc32c_finish(c)
+
+// Whether the 4 bytes at `at` of the page are "NVFS".
+fn is_magic(var p: ImgPage, at: Int) -> Bool
+    p[at] == ('N' as u8) and p[at + 1] == ('V' as u8) and p[at + 2] == ('F' as u8) and p[at + 3] == ('S' as u8)
+
+// The offset of the superblock record in the first 128 bytes of the page, or -1.  The log starts at byte 4 and 0xFF
+// bytes between records are skipped; a record whose CRC fails or that reaches beyond the 128 bytes ends the search.
+fn find_record(var p: ImgPage) -> Int
+    var off = 4
+    // Each step moves at least one byte, so HEAD_BYTES steps reach the end of the window.
+    for _k in 0..HEAD_BYTES
+        if off + 4 <= HEAD_BYTES
+            if p[off] == (0xFF as u8)
+                off = off + 1
+            else
+                let len = (p[off + 2] as Int) | ((p[off + 3] as Int) << 8)
+                if off + 4 + len + 4 > HEAD_BYTES
+                    return 0 - 1
+                if le32(var p, off + 4 + len) != crc_of(var p, off, 4 + len)
+                    return 0 - 1
+                if p[off] == (1 as u8) and len == 32 and is_magic(var p, off + 4)
+                    return off
+                off = off + 4 + len + 4
+    0 - 1
+
+// Checks the head of an image against the device's geometry: 0 when it fits, else the bits of the reasons it does not
+// (HEAD_NO_SUPERBLOCK alone when there is no record).  The page holds the first 128 bytes of the file.
+pub fn check_head(var p: ImgPage, unit: Int, count: Int, page: Int) -> Int
+    let at = find_record(var p)
+    if at < 0
+        return HEAD_NO_SUPERBLOCK
+    var bad = 0
+    let bs = le32(var p, at + 4 + 8)
+    let bc = le32(var p, at + 4 + 12)
+    if bs != unit
+        bad = bad | HEAD_BLOCK_SIZE
+    if bc != count
+        bad = bad | HEAD_BLOCK_COUNT
+    var meta = page
+    if meta < 4
+        meta = 4
+    if bs == unit and at != meta
+        bad = bad | HEAD_RECORD_START
+    bad
+
+// ── The upload ──────────────────────────────────────────────────────────
+
+// Whether the geometry is one the server programs: blocks of 256 bytes or a multiple of them, pages of 4 to 64 bytes
+// that divide 128.
+fn geometry_ok<D: DataStore[e]>(data: D) -> Bool [mutate, e]
+    let unit = data.block_bytes()
+    let page = data.page_bytes()
+    if unit < 256 or unit % 256 != 0 or data.block_count() < 2
+        return false
+    page >= 4 and page <= SECOND_BYTES and HEAD_BYTES % page == 0
+
+// Ends the upload, remounting the volume when it was taken.
+fn finish_with<D: DataStore[e]>(data: D, var s: Smp, rc: Int) -> Int [mutate, e]
+    if s.up.live
+        data.remount()
+    s.up = smpstate.idle()
+    rc
+
+// Ends a data upload that is in progress, if there is one, and mounts the volume again if the upload took it: a request
+// that starts another kind of upload or erases the second slot calls it.
+pub fn release<D: DataStore[e]>(data: D, var s: Smp) [mutate, e]
+    if s.up.target == 1
+        let _ = finish_with(data, var s, EOK)
+
+// Whether the `n` bytes of the page from `from` are all erased.
+fn blank(var p: ImgPage, from: Int, n: Int) -> Bool
+    for i in 0..n
+        if p[from + i] != (0xFF as u8)
+            return false
+    true
+
+// Programs the piece gathered, which holds at least one byte.
+fn flush_tail<D: DataStore[e]>(data: D, var s: Smp) -> Int [mutate, e]
+    let unit = data.block_bytes()
+    let at = s.up.body_off
+    let n = s.up.held
+    s.up.held = 0
+    if blank(var s.up.page, TAIL_AT, n)
+        return EOK
+    if data.program(at / unit, at % unit, var s.up.page, TAIL_AT, n)
+        return EOK
+    EUNKNOWN
+
+// The head is whole: checks it, takes the volume and erases the region.
+fn begin<D: DataStore[e]>(data: D, var s: Smp) -> Int [mutate, e]
+    if check_head(var s.up.page, data.block_bytes(), data.block_count(), data.page_bytes()) != 0
+        return EINVAL
+    if not data.unmount()
+        return EBUSY
+    s.up.live = true
+    for b in 0..data.block_count()
+        if not data.erase(b)
+            return EUNKNOWN
+    EOK
+
+// Writes what the last bytes held back: the records of block 0 after its first page, the first page of block 1, and
+// last the first page of block 0, which holds the word that seals the block.
+fn seal<D: DataStore[e]>(data: D, var s: Smp) -> Int [mutate, e]
+    let page = data.page_bytes()
+    if not data.program(0, page, var s.up.page, page, HEAD_BYTES - page)
+        return EUNKNOWN
+    if not blank(var s.up.page, SECOND_AT, page)
+        if not data.program(1, 0, var s.up.page, SECOND_AT, page)
+            return EUNKNOWN
+    if not data.program(0, 0, var s.up.page, 0, page)
+        return EUNKNOWN
+    EOK
+
+// Takes the byte `b`, which is byte `f` of the file.
+fn take<D: DataStore[e]>(data: D, var s: Smp, f: Int, b: Int) -> Int [mutate, e]
+    let unit = data.block_bytes()
+    let page = data.page_bytes()
+    if f < HEAD_BYTES
+        s.up.page[f] = b as u8
+        if f == HEAD_BYTES - 1
+            return begin(data, var s)
+        return EOK
+    if f >= unit and f < unit + page
+        s.up.page[SECOND_AT + f - unit] = b as u8
+        return EOK
+    if s.up.held == 0
+        s.up.body_off = f
+    s.up.page[TAIL_AT + s.up.held] = b as u8
+    s.up.held = s.up.held + 1
+    var rc = EOK
+    if s.up.held == TAIL_BYTES or (f + 1) % unit == 0 or f + 1 == s.up.total
+        rc = flush_tail(data, var s)
+    if rc == EOK and f + 1 == s.up.total
+        rc = seal(data, var s)
+        if rc == EOK
+            s.up.done = true
+    rc
+
+// Takes the `n` bytes at `at` of the request as the file bytes from `s.up.next` on.
+fn ingest<D: DataStore[e]>(data: D, var s: Smp, at: Int, n: Int) -> Int [mutate, e]
+    for i in 0..n
+        let f = s.up.next
+        s.up.next = f + 1
+        let rc = take(data, var s, f, s.rx[at + i] as Int)
+        if rc != EOK
+            return rc
+    EOK
+
+// The answer to an upload request: the offset the server expects next, and `match` once the file is written.
+fn answer(var s: Smp, h: SmpHdr) -> Int
+    smprsp.begin(var s.tx, h)
+    if s.up.done
+        smpcbor.put_head(var s.tx, MAJOR_MAP, 2)
+        smpcbor.put_uint(var s.tx, "off", s.up.next)
+        smpcbor.put_bool(var s.tx, "match", true)
+    else
+        smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+        smpcbor.put_uint(var s.tx, "off", s.up.next)
+    smprsp.finish(var s.tx)
+
+// The response to an upload request of image 1.  `first` says the request is the first of a file.
+pub fn upload<D: DataStore[e]>(data: D, var s: Smp, h: SmpHdr, first: Bool) -> Int [mutate, e]
+    // smpimg.nv's `handle_with` has checked that the request has an offset and bytes.
+    let off = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "off", 0)
+    let d = smpcbor.find(var s.rx, SMP_HDR_BYTES, "data")
+    if first
+        let total = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "len", 0 - 1)
+        let _ = finish_with(data, var s, EOK)
+        if not geometry_ok(data)
+            return smprsp.error(var s.tx, h, true, ENOTSUP)
+        if total != data.block_bytes() * data.block_count()
+            return smprsp.error(var s.tx, h, true, EINVAL)
+        s.up.target = 1
+        s.up.total = total
+        s.up.page.clear()
+        for _i in 0..512
+            let _ = s.up.page.push(0xFF as u8)
+    else if off != s.up.next or s.up.total == 0 or s.up.target != 1
+        return answer(var s, h)
+    if s.up.next + d.arg > s.up.total
+        return answer(var s, h)
+    let rc = ingest(data, var s, d.at, d.arg)
+    if rc != EOK
+        return smprsp.error(var s.tx, h, true, finish_with(data, var s, rc))
+    if s.up.done
+        let m = answer(var s, h)
+        data.remount()
+        s.up.live = false
+        return m
+    answer(var s, h)

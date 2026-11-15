@@ -11,6 +11,11 @@
 // does what the bootloader does with the two slots (smpsim.nv).  `socat`
 // makes a pty of the stream, which a serial client opens as a device.
 //
+// The files are those of a novofs volume on a data region of 64 blocks of 512 bytes in RAM
+// (smpflash.nv), formatted at start unless `--volume` names an image, and the region is image 1 of the
+// image group: `image upload --image 1` sends it a file `novofs-tools mk` wrote.  A file is gathered in
+// `max_file_bytes` before it is written.
+//
 //   --slot-a IMAGE   a NOVB image placed in slot A as a probe would place it.
 //                    Its header gives the header size, the chip and the board
 //                    an upload must match.
@@ -26,6 +31,9 @@
 //                    first B bytes (a program) or half its unit (an erase).
 //   --garble N       one character of the response to the N-th request is
 //                    changed, so that the check of its frame fails.
+//   --volume FILE    the data region is read from FILE at start when it exists (a volume image of
+//                    64 blocks of 512 bytes, 32,768 bytes), and written to FILE after every request,
+//                    so that `novofs-tools cat FILE /path` reads what a client sent.
 //   --verbose        one line for each request.
 
 use std.bytes
@@ -39,8 +47,15 @@ use smpstate
 use smpsess
 use smpboot
 use smpsim
-use smpram
 use smpreq
+use smpflash
+use smpdata
+use smpnvfs
+use smpfs
+use smphdr
+use smphdr.{ Span }
+use nvfs
+use smpflash.{ RamBlocks }
 
 // The bytes the session wrote since the last send.
 var out: Vec[u8; 4096] = Vec.new()
@@ -58,6 +73,80 @@ impl SmpPort[mutate] for Line
 
 var sess = smpstate.session()
 var ram  = bootram.ram_slots(256, 64)
+
+// The volume of the data region.  A data image replaces the cells under it, so the volume is mounted again
+// afterwards: the mount formats a region that holds no volume.
+var vol: Volume<RamBlocks> = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+
+@value
+struct HostFiles
+    id: Int
+
+impl FileStore[mutate] for HostFiles
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [mutate]
+        smpnvfs.size(vol, var b, name)
+
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [mutate]
+        smpnvfs.read(vol, var b, name, off, n, var out)
+
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [mutate]
+        smpnvfs.write(vol, var b, name, off, total, data)
+
+// The data region as a data image reaches it: the volume is let go before the first erase and mounted again after
+// the last write.
+@value
+struct HostData
+    id: Int
+
+impl DataStore[mutate] for HostData
+    fn block_bytes(self) -> Int [mutate]
+        smpflash.RamData { id: 0 }.block_bytes()
+
+    fn block_count(self) -> Int [mutate]
+        smpflash.RamData { id: 0 }.block_count()
+
+    fn page_bytes(self) -> Int [mutate]
+        smpflash.RamData { id: 0 }.page_bytes()
+
+    fn unmount(self) -> Bool [mutate]
+        if not smpflash.RamData { id: 0 }.unmount()
+            return false
+        let _ = vol.unmount()
+        true
+
+    fn remount(self) [mutate]
+        vol = nvfs.mount_with(smpflash.RamBlocks { id: 0 }, nvfs.default_config(), true)
+        smpflash.RamData { id: 0 }.remount()
+
+    fn erase(self, block: Int) -> Bool [mutate]
+        smpflash.RamData { id: 0 }.erase(block)
+
+    fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [mutate]
+        smpflash.RamData { id: 0 }.program(block, off, var buf, from, n)
+
+fn save_volume(path: Str) -> Bool [fs, mutate]
+    var all: [Int] = []
+    for i in 0..smpflash.RAM_UNIT * smpflash.RAM_BLOCKS
+        list.push(all, smpflash.peek(i))
+    match fs.open_write(path + ".tmp")
+        None     => false
+        Some(fd) =>
+            let failed = fs.write_at(fd, 0, all)
+            fs.close(fd)
+            match failed
+                Some(_) => false
+                None    => fs.rename(path + ".tmp", path)
+
+fn load_volume(path: Str) -> Bool [fs, mutate]
+    match fs.read_bytes(path)
+        None    => false
+        Some(b) =>
+            if bytes.len(b) != smpflash.RAM_UNIT * smpflash.RAM_BLOCKS
+                return false
+            for i in 0..bytes.len(b)
+                smpflash.poke(i, bytes.byte_at(b, i) ?? 0xFF)
+            vol = nvfs.mount_with(smpflash.RamBlocks { id: 0 }, nvfs.default_config(), true)
+            true
 
 fn flag(args: [Str], name: Str, fallback: Str) -> Str
     for i in 0..args.len()
@@ -140,7 +229,7 @@ fn log_request() [io, mutate]
     println(line)
 
 // Serves one connection until the peer closes it.
-fn serve(c: Sock, state: Str, verbose: Bool, garble: Int) [io, fs, net, mutate]
+fn serve(c: Sock, state: Str, volume: Str, verbose: Bool, garble: Int) [io, fs, net, mutate]
     var going = true
     while going
         match net.recv_bytes(c, 512)
@@ -148,13 +237,16 @@ fn serve(c: Sock, state: Str, verbose: Bool, garble: Int) [io, fs, net, mutate]
                 going = false
             Some(chunk) =>
                 for i in 0..bytes.len(chunk)
-                    let done = smpsess.feed(smpboot.ram_store(ram), smpsim.sim_os(ram), RamFile { id: 0 },
-                                            Line { id: 0 }, var sess, bytes.byte_at(chunk, i) ?? 0)
+                    let done = smpsess.feed_with(smpboot.ram_store(ram), smpsim.sim_os(ram), HostFiles { id: 0 },
+                                                 HostData { id: 0 }, Line { id: 0 }, var sess,
+                                                 bytes.byte_at(chunk, i) ?? 0)
                     if done
                         if verbose
                             log_request()
                         if state != ""
                             let _ = save(state)
+                        if volume != ""
+                            let _ = save_volume(volume)
                         if bootram.is_off()
                             println("power cut after ${bootram.ops()} operations")
                             process.exit(0)
@@ -167,6 +259,7 @@ fn main() [io, fs, net, mutate]
     let args = env.user_args()
     let port = str.to_int(flag(args, "--port", "4000")) ?? 4000
     let state = flag(args, "--state", "")
+    let volume = flag(args, "--volume", "")
     let verbose = has_flag(args, "--verbose")
     let cut = str.to_int(flag(args, "--cut", "0")) ?? 0
     let tear = str.to_int(flag(args, "--tear", "-1")) ?? 0 - 1
@@ -186,6 +279,10 @@ fn main() [io, fs, net, mutate]
         if not load(state)
             eprintln("host_server: ${state} is not the slots of this server")
             process.exit(2)
+    if volume != "" and fs.exists(volume)
+        if not load_volume(volume)
+            eprintln("host_server: ${volume} is not a volume image of the data region")
+            process.exit(2)
     if cut > 0
         bootram.schedule_cut(cut, tear)
     match net.listen_on("127.0.0.1", port)
@@ -198,5 +295,5 @@ fn main() [io, fs, net, mutate]
                 match net.accept(server)
                     None         => ()
                     Some((c, _)) =>
-                        serve(c, state, verbose, garble)
+                        serve(c, state, volume, verbose, garble)
                         net.close(c)

@@ -32,11 +32,11 @@ use smpimg
 use smpos
 use smpfs
 use smpout
+use smpdata
 
-// The response to the `n`-byte request in `s.rx`, written to `s.tx`.  Answers
-// the length of the response, 0 when there is none.
-pub fn handle<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, files: F, var s: Smp,
-                                                               n: Int) -> Int [mutate, e, f, g]
+// Reads the header of the `n`-byte request in `s.rx` and checks the request.  Answers the length of the response to a
+// request that is refused (0 when it has no header to answer), and -1 for one that is whole and goes to its group.
+fn gate(var s: Smp, n: Int) -> Int
     let h = smphdr.hdr_read(var s.rx)
     if not h.ok
         s.errors = s.errors + 1
@@ -50,10 +50,35 @@ pub fn handle<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, fi
     else if smpcbor.check_map(var s.rx, SMP_HDR_BYTES, s.rx.len()) < 0
         s.errors = s.errors + 1
         return smprsp.error(var s.tx, h, false, EINVAL)
+    0 - 1
+
+// The response to the `n`-byte request in `s.rx`, written to `s.tx`.  Answers
+// the length of the response, 0 when there is none.  The device has no data region: image 1 answers ENOTSUP.
+pub fn handle<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, files: F, var s: Smp,
+                                                               n: Int) -> Int [mutate, e, f, g]
+    let r = gate(var s, n)
+    if r >= 0
+        return r
+    let h = smphdr.hdr_read(var s.rx)
     if h.group == GROUP_OS
         return smpos.handle(os, var s, h)
     if h.group == GROUP_IMAGE
         return smpimg.handle(img, var s, h)
+    if h.group == GROUP_FS
+        return smpfs.handle(files, var s, h)
+    smprsp.error(var s.tx, h, false, ENOTSUP)
+
+// `handle` for a device that has a data region (smpdata.nv), image 1 of the image group.
+pub fn handle_with<S: ImageStore[e], O: OsInfo[f], F: FileStore[g], D: DataStore[k]>(
+        img: S, os: O, files: F, data: D, var s: Smp, n: Int) -> Int [mutate, e, f, g, k]
+    let r = gate(var s, n)
+    if r >= 0
+        return r
+    let h = smphdr.hdr_read(var s.rx)
+    if h.group == GROUP_OS
+        return smpos.handle(os, var s, h)
+    if h.group == GROUP_IMAGE
+        return smpimg.handle_with(img, data, var s, h)
     if h.group == GROUP_FS
         return smpfs.handle(files, var s, h)
     smprsp.error(var s.tx, h, false, ENOTSUP)
@@ -75,10 +100,9 @@ fn enqueue(var s: Smp, m: Int) -> Int
     s.errors = s.errors + 1
     0
 
-// The response to the `n`-byte request in `s.rx`, queued behind the responses that wait.  Answers the length of the
-// response queued, 0 when there is none.
-pub fn answer<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, files: F, var s: Smp,
-                                                               n: Int) -> Int [mutate, e, f, g]
+// What `answer` does with a request that arrives while responses wait: the length of the response it queued
+// instead, or -1 when the request is to be executed.
+fn hold_back(var s: Smp) -> Int
     let h = smphdr.hdr_read(var s.rx)
     let waiting = s.out.len() > 0
     if waiting and h.ok and not (is_upload(h) and smpout.free(var s.out) >= UPLOAD_ANSWER_BYTES)
@@ -87,20 +111,53 @@ pub fn answer<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, fi
             return enqueue(var s, smpimg.upload_offset(var s, h))
         s.errors = s.errors + 1
         return enqueue(var s, smprsp.error(var s.tx, h, false, EBUSY))
+    0 - 1
+
+// The response to the `n`-byte request in `s.rx`, queued behind the responses that wait.  Answers the length of the
+// response queued, 0 when there is none.
+pub fn answer<S: ImageStore[e], O: OsInfo[f], F: FileStore[g]>(img: S, os: O, files: F, var s: Smp,
+                                                               n: Int) -> Int [mutate, e, f, g]
+    let held = hold_back(var s)
+    if held >= 0
+        return held
     enqueue(var s, handle(img, os, files, var s, n))
+
+// `answer` for a device that has a data region.
+pub fn answer_with<S: ImageStore[e], O: OsInfo[f], F: FileStore[g], D: DataStore[k]>(
+        img: S, os: O, files: F, data: D, var s: Smp, n: Int) -> Int [mutate, e, f, g, k]
+    let held = hold_back(var s)
+    if held >= 0
+        return held
+    enqueue(var s, handle_with(img, os, files, data, var s, n))
+
+// Takes the byte `b` of the line into the receiver: the length of the request it completed, 0 for none.
+fn take(var s: Smp, b: Int) -> Int
+    smpserial.rx_byte(var s.link, var s.rx, b)
+
+// Sends the response of `m` bytes on `port` and, when the request was a reset, resets.
+fn finish_feed<O: OsInfo[f], P: SmpPort[k]>(os: O, port: P, var s: Smp, m: Int) [mutate, f, k]
+    if m > 0
+        smpserial.send(port, var s.tx, m)
+    if s.reset_after
+        s.reset_after = false
+        os.reset()
 
 // Hands the byte `b` of the line to the session.  Answers true when the byte
 // completed a request, which has then been answered on `port`.
 pub fn feed<S: ImageStore[e], O: OsInfo[f], F: FileStore[g], P: SmpPort[k]>(img: S, os: O, files: F,
                                                                             port: P, var s: Smp,
                                                                             b: Int) -> Bool [mutate, e, f, g, k]
-    let n = smpserial.rx_byte(var s.link, var s.rx, b)
+    let n = take(var s, b)
     if n == 0
         return false
-    let m = handle(img, os, files, var s, n)
-    if m > 0
-        smpserial.send(port, var s.tx, m)
-    if s.reset_after
-        s.reset_after = false
-        os.reset()
+    finish_feed(os, port, var s, handle(img, os, files, var s, n))
+    true
+
+// `feed` for a device that has a data region.
+pub fn feed_with<S: ImageStore[e], O: OsInfo[f], F: FileStore[g], D: DataStore[m], P: SmpPort[k]>(
+        img: S, os: O, files: F, data: D, port: P, var s: Smp, b: Int) -> Bool [mutate, e, f, g, m, k]
+    let n = take(var s, b)
+    if n == 0
+        return false
+    finish_feed(os, port, var s, handle_with(img, os, files, data, var s, n))
     true

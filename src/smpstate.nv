@@ -48,6 +48,10 @@ struct ImgUp
     upgrade: Bool
     // Whether the whole image is written and its hash holds.
     done: Bool
+    // The image the upload is for: 0 the firmware, 1 the data region (smpdata.nv).
+    target: Int
+    // Data region only: the bytes of the piece being gathered in the page, which begins at the file offset `body_off`.
+    held: Int
     page: Vec[u8; 512]
 
 // An SMP server's session.
@@ -73,4 +77,4 @@ pub fn session() -> Smp
 // An upload that has not started.
 pub fn idle() -> ImgUp
     ImgUp { live: false, total: 0, skip: 0, image_total: 0, next: 0, body_off: 0, upgrade: false,
-            done: false, page: Vec.new() }
+            done: false, target: 0, held: 0, page: Vec.new() }

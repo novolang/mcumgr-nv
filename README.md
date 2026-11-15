@@ -6,9 +6,10 @@ MCUboot, Zephyr, the nRF Connect SDK or Apache Mynewt.  It lists the images a
 device holds, uploads a new one, marks it for a test and confirms it.  This
 package is the server half of SMP for a device that has no heap allocator,
 over the console framing of a serial line, with the image group written on
-the slot writer of [novoboot](https://novo-lang.org/packages/novoboot).  It
-also holds a client for a host, so that a bench can talk to a device without
-another tool.
+the slot writer of [novoboot](https://novo-lang.org/packages/novoboot) and the
+file group over a mounted [novofs](https://novo-lang.org/packages/novofs)
+volume.  It also holds a client for a host, so that a bench can talk to a device
+without another tool.
 
 ## What it is
 
@@ -117,11 +118,14 @@ length, the group, the sequence number and the command.  The body is the map
 | `smpstate` | The session: two packet buffers, the queue of responses that wait, the receiver and the progress of an upload. |
 | `smpimg` | The image group and the `ImageStore` trait it asks of a device. |
 | `smpos` | The OS group and the `OsInfo` trait. |
-| `smpfs` | The file group, the `FileStore` trait and `NoFiles`. |
-| `smpsess` | `handle`, which answers one request, `answer`, which queues the response behind the ones that wait, and `feed`, which takes one byte of a line. |
+| `smpfs` | The file group (download, upload, status, CRC-32, supported types, close), the `FileStore` trait and `NoFiles`. |
+| `smpnvfs` | `NvfsFiles`, a `FileStore` over a mounted novofs volume, and `size`, `read` and `write`, the three calls a program's own store makes. |
+| `smpdata` | The data region as image 1: the `DataStore` trait, the check of the first block, and the upload. |
+| `smpsess` | `handle`, which answers one request, `answer`, which queues the response behind the ones that wait, and `feed`, which takes one byte of a line; `handle_with`, `answer_with` and `feed_with` for a device with a data region. |
 | `smpout` | The queue of responses that wait to be sent, oldest first. |
 | `smpboot` | `ImageStore` over novoboot's slot writer, for a board and for slots in RAM. |
 | `smpram` | A `FileStore` that keeps one file in RAM. |
+| `smpflash` | A data region in RAM with power-cut injection: a novofs `Flash` device and the `DataStore` over it, for the suites and the host server. |
 | `smpbudget` | The RAM the configuration keys add up to. |
 | `smpsim` | The bootloader's start-up on slots in RAM, for a host server. |
 | `smpreq` | Requests to a server and readings of its responses. |
@@ -151,8 +155,8 @@ packet into `sess.rx` and calls `smpsess.handle`, which leaves the response in
    a boolean, a byte string or a text string.  A nested map, a tag or an
    indefinite length is answered 3 (invalid).
 4. **The task statistics, memory pool statistics, date and time, console echo
-   control, OS information, core, hash and supported-type commands are
-   answered 8 (not supported).**
+   control, OS information and core commands are answered 8 (not
+   supported).**
 5. **`image list` lists the images whose header holds and whose bytes are
    all there.**  Slot 0 is the first
    slot: `active`, `bootable`, and `confirmed` when its confirmed word is set
@@ -197,13 +201,45 @@ packet into `sess.rx` and calls `smpsess.handle`, which leaves the response in
 13. **A packet is at most `smp_buf_bytes` long.**  The answer to the
     parameters request names it.  A line of the serial framing carries at
     most 93 bytes of a packet.
+14. **A file is named by an absolute path and the data of a chunk is a byte
+    string.**  The Go `mcumgr` and `smpmgr` send `data` of an upload as a byte
+    string and read the `data` of a download as one, although Zephyr's page
+    types the upload's as a text string.  A path is printable ASCII.
+15. **A file is gathered whole before it is written.**  The volume has no write
+    at an offset, so the server holds the upload in `max_file_bytes` of RAM and
+    calls `file_write` once, when the last chunk has arrived.  A file larger than
+    the buffer is answered 7 (message size) at its first chunk and nothing is
+    held or written; a file that is cut short is not a file, and the volume keeps
+    the one that was there.
+16. **`fs hash` answers the CRC-32 of the file or of a range.**  The polynomial
+    is 0xEDB88320 reflected with the start and the final xor 0xFFFFFFFF, which
+    Zephyr's `crc32`; the number comes back as `output`, with `type`, `len`
+    and, when it is not 0, `off`.  `sha256` is answered 8 and any other type 3.
+    The supported types are `crc32` alone, a number of 4 bytes.
+17. **Image 1 is the data region.**  An upload with `image` 1 carries the volume
+    image `novofs-tools mk --target` wrote, whose length must be the region's
+    (3 otherwise, with nothing touched).  The server holds the first 128 bytes and
+    checks the superblock record in them against the device's block size, block
+    count and record start before it erases anything (3 if it fails), asks the
+    program to let the volume go (10 if it cannot), erases the region and
+    programs the file as it arrives, last the first page of block 0, which holds
+    the word that seals the block.  A cut upload leaves block 0 unsealed and
+    `mount_with(dev, cfg, true)` formats the region.  The image group lists
+    image 0 only; the slot information lists image 1 with the size of the region;
+    a state write that names image 1 is answered 8.  The check is that of the
+    toolchain's `novo flash --data` for an image whose superblock is in block 0,
+    which every image `novofs-tools mk` writes has; an image with its superblock
+    in block 1 alone is refused.
 
 ## Running on a microcontroller
 
 The modules `smphdr`, `smpcbor`, `smprsp`, `smpserial`, `smpfrag`, `smpstate`,
-`smpout`, `smpimg`, `smpos`, `smpfs`, `smpsess`, `smpboot`, `smpram` and `smpbudget`
-build for a microcontroller with no heap allocation after start-up, on the
-embedded tier.  `smpfrag` is for a transport that carries a packet in pieces and
+`smpout`, `smpimg`, `smpdata`, `smpos`, `smpfs`, `smpsess`, `smpboot`, `smpram` and
+`smpbudget` build for a microcontroller with no heap allocation after start-up, on
+the embedded tier.  `smpnvfs` builds for it too, and allocates: a path is a string,
+which a device builds in the arena, inside a `system` block, from one-character
+literals (the embedded tier has no other way to make a string from a byte), so a
+program that serves files over a volume has an arena.  `smpfrag` is for a transport that carries a packet in pieces and
 marks no end, such as Bluetooth Low Energy: `rx_byte` puts the pieces together
 in the session's request buffer by the Data Length of the first, `room` and
 `next_piece` cut a response by the link's ATT_MTU.  Such a link can have the next
@@ -217,7 +253,8 @@ in the package noble-services (`smp_gatt`), which asks a server like the one in
 orbit/noble-examples/pc/fota_product.nv for the bytes.
 `tests/embedded_probe.nv` builds them for a Cortex-M4 and, under QEMU, frames
 an echo request and a parameters request, feeds them to a session and decodes
-the responses.  The device programs in `examples/` build for the nRF52832-DK
+the responses, then sends a data image of two blocks as image 1 and compares the
+blocks it programmed.  The device programs in `examples/` build for the nRF52832-DK
 and the STM32F407G-DISC1 with the serve loop checked for allocation.
 
 `smpreq`, `smpclient`, `smpcli`, `smppack` and `smpsim` use byte buffers,
@@ -234,7 +271,7 @@ size comes from three configuration keys, written in a config file under a
 | --- | --- | --- |
 | `smp_buf_bytes` | 512 | The buffer a request is reassembled in, the buffer a response is written to and the queue of responses that wait each. |
 | `chunk_bytes` | 256 | The most file octets one download response carries. |
-| `max_file_bytes` | 1024 | The largest file the RAM file store holds. |
+| `max_file_bytes` | 1024 | The largest file the RAM file store holds, and the RAM that gathers an upload for a novofs volume. |
 
 `novo config explain` prints the storage they cost: with the defaults 2,176
 bytes for the session's buffers and 1,024 for the RAM file store.
@@ -246,11 +283,22 @@ every method of the image store and no code of the protocol.
 
 | Board | Device program | Does nothing | Calls the image store |
 | --- | --- | --- | --- |
-| nRF52832-DK | 40,224 B flash, 5,596 B RAM | 3,204 B flash, 2,312 B RAM | 22,756 B flash, 4,804 B RAM |
-| STM32F407G-DISC1 | 41,564 B flash, 5,628 B RAM | 5,488 B flash, 2,624 B RAM | 23,952 B flash, 4,836 B RAM |
+| nRF52832-DK | 42,276 B flash, 6,132 B RAM | 4,380 B flash, 2,320 B RAM | 23,736 B flash, 4,804 B RAM |
+| STM32F407G-DISC1 | 42,944 B flash, 6,164 B RAM | 5,488 B flash, 2,624 B RAM | 24,516 B flash, 4,836 B RAM |
 
-The protocol over the image store is 17.5 KB of flash and 792 bytes of RAM on
-the first board and 17.6 KB and 792 bytes on the second.
+The protocol over the image store is 18.1 KB of flash and 1,328 bytes of RAM on
+the first board and 18.0 KB and 1,328 bytes on the second (measured with novo
+0.25.0-71, 2026-11-15; the figures of 0.1.2 were measured with an earlier build of
+the compiler).  These programs serve no files and no data region (`NoFiles`,
+`NoData`), and a build for them holds none of `smpdata`: the checksum and the
+supported types of the file group are what 0.1.3 adds to them, 0.9 KB of flash
+on the first board and 0.7 KB on the second.
+
+A device that serves files over a novofs volume and takes the data region as an
+image adds the filesystem, which is 45.7 KB of flash by novofs's own report, its
+buffers and the 1,032 bytes that gather an upload; the program that does it on
+the nRF54LM20 DK, the firmware update demo of orbit/noble-examples, measures
+49.1 KB of flash and 3.2 KB of RAM more than the same program with `NoFiles`.
 
 ## What is not MCUmgr
 
@@ -264,12 +312,16 @@ the first board and 17.6 KB and 792 bytes on the second.
 - The `upgrade` flag of an upload is honoured by comparing the version of the
   header with the running image's.  The answer to bootloader information has no
   `no-downgrade`, because novoboot compares no versions.
-- The image group holds one image, number 0.  `image` is accepted and not
-  looked at, and the slot of an erase must be 1.
+- The image group holds two images: number 0, the firmware, and number 1, the data
+  region, which has no hash, no version and no revert.  The slot of an erase must be 1.
 - The groups for statistics, settings, log, crash, split, run, shell and
   enumeration answer 8.
-- A file of the file group is held whole in the store; `smpram` holds one file,
-  and a store on a file system is a `FileStore` of the program's own.
+- A file of the file group is held whole in RAM until its last chunk has arrived;
+  `smpram` holds one file, and `smpnvfs` writes it to a novofs volume.
+- In a request of version 1 an error of the file or the image group is the map `err` with
+  the group and the code of `mcumgr_err_t`, and Zephyr's group codes are not translated: the
+  code 7 that `smpmgr` shows as `FILE_READ_FAILED` is "message size" here.  A request of version
+  0, which the Go `mcumgr` sends, gets a top-level `rc`.
 - Bluetooth and UDP transports are not here.  A transport that delivers whole
   packets calls `smpsess.handle`.
 
@@ -297,10 +349,21 @@ To run the reference client against the host server, make a pty of its port
 and name it:
 
 ```bash
-host_server --slot-a a.img --port 4000 &
+host_server --slot-a a.img --volume region.bin --port 4000 &
 socat -d -d pty,raw,echo=0,link=/tmp/smp-pty TCP:127.0.0.1:4000 &
 mcumgr --conntype serial --connstring dev=/tmp/smp-pty,baud=115200,mtu=512 image list
+mcumgr --conntype serial --connstring dev=/tmp/smp-pty,baud=115200,mtu=512 fs upload f.bin /f.bin
+mcumgr --conntype serial --connstring dev=/tmp/smp-pty,baud=115200,mtu=512 image upload -n 1 files.bin
+novofs-tools cat region.bin /f.bin
 ```
+
+The server's files are a novofs volume on a data region of 64 blocks of 512 bytes
+in RAM (the geometry of the nRF54LM20 DK's), which `--volume` loads from and
+writes to a file after every request, so that `novofs-tools` reads what a client sent.
+`files.bin` is `novofs-tools mk files -o files.bin --target=nrf54lm20-dk`.  `smpmgr`
+speaks the same: `smpmgr --port /tmp/smp-pty file upload f.bin /f.bin`, `file download`,
+`file get-hash`, `file read-size`, `file get-supported-hash-types`, and `image upload
+--slot 1 --format any files.bin` for the data region.
 
 `mcumgr` is installed with `go install
 github.com/apache/mynewt-mcumgr-cli/mcumgr@latest`.  The facts below are what
@@ -316,6 +379,9 @@ log.
 - It never stops retrying a link that has closed, so a script gives it a time
   limit.
 - It sends `hash` as null when `image confirm` has no argument.
+- `fs upload` sends `data` as a byte string, and `fs download` reads it as one; the Go
+  client has no hash or status command, and `image upload -n 1` sends the first chunk with
+  `image` 1.
 
 ## Sources
 
@@ -339,7 +405,9 @@ log.
 novo test tests/cbor_tests.nv      #  7: the header and the flat maps
 novo test tests/serial_tests.nv    #  3: the CRC-16 and the framing
 novo test tests/session_tests.nv   #  9: requests through the framing, the OS group, errors
-novo test tests/fs_tests.nv        #  8: the file group
+novo test tests/fs_tests.nv        # 11: the file group, the checksum and the supported types
+novo test tests/nvfs_tests.nv      #  6: the file group over a novofs volume
+novo test tests/data_tests.nv      # 15: the data region as image 1, the vectors of the toolchain's check, a cut at each flash operation
 novo test tests/image_tests.nv     # 18: the image group, resume, a power cut at every flash operation, the marks of a swap
 novo test tests/queue_tests.nv     #  8: requests in flight, answered in order through the queue of responses
 novo test tests/store_tests.nv     #  5: the image store called out of order and with a failing flash

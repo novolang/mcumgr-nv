@@ -17,6 +17,7 @@ use smpsim
 use smpfs
 use smpram
 use smpreq
+use crc
 
 var s   = smpstate.session()
 var ram = bootram.ram_slots(256, 64)
@@ -226,11 +227,15 @@ fn test_close_is_answered_and_the_other_commands_are_not_supported() [io, mutate
     let a = smpreq.plain(var s.rx, OP_WRITE, GROUP_FS, 4, next_seq(), 0)
     let t = call(a)
     test.assert_eq(smpreq.rc_of(var s.tx), 0)
-    let b = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 2, next_seq(), 1)
+    // The writes of the hash and types commands, and any other command, are not supported.
+    let b = smpreq.plain(var s.rx, OP_WRITE, GROUP_FS, 2, next_seq(), 1)
     let t2 = call(b)
     test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
-    let c = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 3, next_seq(), 0)
+    let c = smpreq.plain(var s.rx, OP_WRITE, GROUP_FS, 3, next_seq(), 0)
     let t3 = call(c)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
+    let d = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 9, next_seq(), 0)
+    let t4 = call(d)
     test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
 
 @test
@@ -290,3 +295,89 @@ fn test_a_store_that_fails_is_the_code_it_answers() [io, mutate]
     let b = smpreq.fs_upload(var s.rx, next_seq(), 0, "/x", data(10, 1), 0, 10)
     let t2 = smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), Faulty { id: 0 }, var s, b)
     test.assert_eq(smpreq.rc_of(var s.tx), EUNKNOWN)
+
+// The CRC-32 of the bytes of `file` from `off`, `n` of them, by the table of crc-nv.
+fn crc_of(file: Bytes, off: Int, n: Int) -> Int
+    crc.crc32().checksum(bytes.slice(file, off, off + n))
+
+// Sends a hash request and answers the code.
+fn hash(name: Str, kind: Str, off: Int, len: Int) -> Int [mutate]
+    let m = smpreq.fs_hash(var s.rx, next_seq(), 0, name, kind, off, len)
+    let t = call(m)
+    smpreq.rc_of(var s.tx)
+
+@test
+fn test_the_checksum_is_the_crc32_of_crc_nv_over_whole_files_and_ranges() [io, mutate]
+    fresh()
+    // 1,000 bytes: two pieces of 512 and a short one, so the checksum is carried across reads.
+    let file = data(mcumgr_nv.CONFIG.MAX_FILE_BYTES, 11)
+    let n = mcumgr_nv.CONFIG.MAX_FILE_BYTES
+    test.assert_eq(upload("/crc", file, 200), 0)
+
+    test.case("the whole file, by name alone and with the type")
+    test.assert_eq(hash("/crc", "crc32", 0, 0 - 1), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "output", 0 - 1), crc_of(file, 0, n))
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), n)
+    test.assert_eq(smpreq.text_of(var s.tx, "type"), "crc32")
+    test.assert(not smpcbor.has(var s.tx, SMP_HDR_BYTES, "off", MAJOR_UINT))
+    s.rx.clear()
+    smphdr.hdr_put(var s.rx, smphdr.hdr(OP_READ, 0, 0, GROUP_FS, next_seq(), 2))
+    smpcbor.put_head(var s.rx, MAJOR_MAP, 1)
+    smpcbor.put_str(var s.rx, "name", "/crc")
+    smphdr.hdr_set_len(var s.rx, s.rx.len() - SMP_HDR_BYTES)
+    let t = call(s.rx.len())
+    test.assert_eq(smpreq.uint_of(var s.tx, "output", 0 - 1), crc_of(file, 0, n))
+
+    test.case("a range answers its offset and length")
+    test.assert_eq(hash("/crc", "crc32", 100, 300), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "output", 0 - 1), crc_of(file, 100, 300))
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 100)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 300)
+    test.assert_eq(hash("/crc", "crc32", 600, 0 - 1), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), n - 600)
+    test.assert_eq(smpreq.uint_of(var s.tx, "output", 0 - 1), crc_of(file, 600, n - 600))
+
+    test.case("an empty range is the CRC of nothing")
+    test.assert_eq(hash("/crc", "crc32", n, 0 - 1), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "output", 0 - 1), 0)
+
+    test.case("the CRC-32 of the check string is the published value")
+    test.assert_eq(upload("/check", bytes.from_str("123456789"), 100), 0)
+    test.assert_eq(hash("/check", "crc32", 0, 0 - 1), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "output", 0 - 1), 0xCBF43926)
+
+@test
+fn test_a_checksum_request_that_cannot_be_answered_says_why() [io, mutate]
+    fresh()
+    test.assert_eq(upload("/crc", data(100, 3), 100), 0)
+    test.assert_eq(hash("/crc", "sha256", 0, 0 - 1), ENOTSUP)
+    test.assert_eq(hash("/crc", "md5", 0, 0 - 1), EINVAL)
+    test.assert_eq(hash("/crc", "crc33", 0, 0 - 1), EINVAL)
+    test.assert_eq(hash("/absent", "crc32", 0, 0 - 1), ENOENT)
+    test.assert_eq(hash("/crc", "crc32", 101, 0 - 1), EINVAL)
+    test.assert_eq(hash("/crc", "crc32", 50, 51), EINVAL)
+    test.assert_eq(hash("/crc", "crc32", 0, 101), EINVAL)
+
+    test.case("a request with no name")
+    let a = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 2, next_seq(), 0)
+    let t = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+    test.case("a store that fails to read is the code it answers")
+    let b = smpreq.fs_hash(var s.rx, next_seq(), 0, "/x", "crc32", 0, 0 - 1)
+    let t2 = smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), Faulty { id: 0 }, var s, b)
+    test.assert_eq(smpreq.rc_of(var s.tx), EUNKNOWN)
+
+@test
+fn test_the_supported_types_are_crc32_alone() [io, mutate]
+    fresh()
+    let a = smpreq.plain(var s.rx, OP_READ, GROUP_FS, 3, next_seq(), 0)
+    let t = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let types = smpcbor.find(var s.tx, SMP_HDR_BYTES, "types")
+    test.assert_eq(types.major, MAJOR_MAP)
+    test.assert_eq(types.arg, 1)
+    let c = smpcbor.find(var s.tx, types.head, "crc32")
+    test.assert_eq(c.major, MAJOR_MAP)
+    test.assert_eq(smpcbor.uint_or(var s.tx, c.head, "format", 0 - 1), 0)
+    test.assert_eq(smpcbor.uint_or(var s.tx, c.head, "size", 0 - 1), 4)

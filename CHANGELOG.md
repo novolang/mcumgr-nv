@@ -5,6 +5,33 @@ All notable changes to mcumgr-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.3 — 2026-11-15
+
+- The file group over a novofs volume.  `smpnvfs` is a `FileStore` for a mounted volume
+  (`NvfsFiles`, and `size`, `read` and `write` for a program that remounts its volume): a
+  download reads the file in pieces of at most 512 bytes, and an upload is gathered in
+  `max_file_bytes` of RAM and written with one `file_write` at its last chunk, so a cut upload
+  leaves the volume as it was and a file larger than the buffer is answered 7 (message size) at its
+  first chunk.  `smpfs` answers the hash command (the CRC-32 of the file or a range, as `output`; `sha256`
+  is 8, any other type 3) and the supported-types command (`crc32`, a number of 4 bytes).
+  The Go `mcumgr` and `smpmgr` both send and read the `data` of a file as a byte string.
+- The data region as image 1 of the image group (`smpdata`, `DataStore`).  An upload that
+  carries `image` 1 is the file `novofs-tools mk --target` wrote: the server checks the length
+  and the superblock record in the first 128 bytes against the device's geometry before any erase,
+  asks the program to let the volume go (10, busy, if it cannot), erases the region, programs the file as it
+  arrives and the first page of block 0 last, which seals the block, so that a cut upload is
+  formatted by the next `mount_with(dev, cfg, true)`.  The slot information lists image 1; a state
+  write that names it is answered 8.  `handle_with`, `answer_with` and `feed_with` take the data store; the
+  entries without `_with` are for a device with no data region, and a build for it holds none of `smpdata`.
+- `smpflash`: a data region of 64 blocks of 512 bytes in RAM with power-cut injection, a novofs `Flash` device
+  and its `DataStore`, for the suites and the host server.  The host server serves a novofs volume on it
+  (`--volume FILE`), and `fs status`, `fs hash`, `fs close` and `image upload --image N` are commands of the
+  client and the `mcumgr-nv` program.
+- Dependencies: novofs ^0.3.2 and crc-nv ^0.1.6 (the superblock's CRC-32C, with the functions that allocate nothing).
+- `tests/nvfs_tests.nv` (6 tests) and `tests/data_tests.nv` (15) are new, `tests/fs_tests.nv` has 3 more, and the
+  data upload runs under QEMU in `tests/embedded_probe.nv`.  The suites cut the upload of a data image at each of its
+  76 flash operations and read what the next mount finds.
+
 ## 0.1.2 — 2026-11-14
 
 - `smpout` and `smpsess.answer`: a transport that sends a response in pieces can have the next

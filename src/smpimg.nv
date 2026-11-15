@@ -37,6 +37,7 @@ use smphdr
 use smpcbor
 use smprsp
 use smpstate
+use smpdata
 
 // What the group reports about one slot, in MCUboot's terms.  `valid` is a
 // header that passed its checks; the slot is listed only then.
@@ -370,12 +371,15 @@ fn first_request<S: ImageStore[e]>(img: S, var s: Smp, data: Found, total: Int) 
             return true
     false
 
-// The response to an upload request.
-fn upload<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+// The response to an upload request of the firmware.  An upload for image 1 answers ENOTSUP: a device with a data
+// region sends it to `handle_with` (smpdata.nv) before it gets here.
+fn upload<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr, image: Int) -> Int [mutate, e]
     let off = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "off", 0 - 1)
     let data = smpcbor.find(var s.rx, SMP_HDR_BYTES, "data")
     if off < 0 or not data.found or data.major != MAJOR_BYTES
         return smprsp.error(var s.tx, h, true, EINVAL)
+    if image == 1
+        return smprsp.error(var s.tx, h, true, ENOTSUP)
     if off == 0
         let total = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "len", 0 - 1)
         if total < 1
@@ -406,11 +410,14 @@ fn erase<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
     abort_upload(var s)
     smprsp.error(var s.tx, h, true, rc)
 
-fn slot_info<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+fn slot_info<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr, region: Int) -> Int [mutate, e]
     smprsp.begin(var s.tx, h)
     smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
     smpcbor.put_text(var s.tx, "images")
-    smpcbor.put_head(var s.tx, MAJOR_ARRAY, 1)
+    if region > 0
+        smpcbor.put_head(var s.tx, MAJOR_ARRAY, 2)
+    else
+        smpcbor.put_head(var s.tx, MAJOR_ARRAY, 1)
     smpcbor.put_head(var s.tx, MAJOR_MAP, 3)
     smpcbor.put_uint(var s.tx, "image", 0)
     smpcbor.put_uint(var s.tx, "max_image_size", img.slot_bytes(1) - img.header_bytes())
@@ -422,19 +429,57 @@ fn slot_info<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
     smpcbor.put_head(var s.tx, MAJOR_MAP, 2)
     smpcbor.put_uint(var s.tx, "slot", 1)
     smpcbor.put_uint(var s.tx, "size", img.slot_bytes(1))
+    if region > 0
+        // Image 1, the data region: one slot, the whole region.
+        smpcbor.put_head(var s.tx, MAJOR_MAP, 3)
+        smpcbor.put_uint(var s.tx, "image", 1)
+        smpcbor.put_uint(var s.tx, "max_image_size", region)
+        smpcbor.put_text(var s.tx, "slots")
+        smpcbor.put_head(var s.tx, MAJOR_ARRAY, 1)
+        smpcbor.put_head(var s.tx, MAJOR_MAP, 2)
+        smpcbor.put_uint(var s.tx, "slot", 0)
+        smpcbor.put_uint(var s.tx, "size", region)
     smprsp.finish(var s.tx)
 
 // The response to a request of the image group in `s.rx`; the packet's
-// length.
+// length.  The device has no data region: a request for image 1 answers ENOTSUP, and a build that reaches no
+// other entry of this module holds none of smpdata.nv.
 pub fn handle<S: ImageStore[e]>(img: S, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    // The image a request names: the firmware (0) unless it says 1, the data region.
+    let image = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "image", 0)
     if h.id == 0 and h.op == OP_READ
         return state_read(img, var s, h)
     if h.id == 0 and h.op == OP_WRITE
+        if image == 1
+            // The data region has no hash, no test and no revert.
+            return smprsp.error(var s.tx, h, true, ENOTSUP)
         return state_write(img, var s, h)
     if h.id == 1 and h.op == OP_WRITE
-        return upload(img, var s, h)
+        return upload(img, var s, h, image)
     if h.id == 5 and h.op == OP_WRITE
         return erase(img, var s, h)
     if h.id == 6 and h.op == OP_READ
-        return slot_info(img, var s, h)
+        return slot_info(img, var s, h, 0)
     smprsp.error(var s.tx, h, true, ENOTSUP)
+
+// `handle` for a device that has a data region: an upload of image 1 goes to `data_store` (smpdata.nv), the slot
+// information lists the region, and a request that ends a data upload (the first request of another upload, an
+// erase of the second slot) gives the volume back first.
+pub fn handle_with<S: ImageStore[e], D: DataStore[f]>(img: S, data_store: D, var s: Smp,
+                                                      h: SmpHdr) -> Int [mutate, e, f]
+    if h.id == 6 and h.op == OP_READ
+        return slot_info(img, var s, h, data_store.block_bytes() * data_store.block_count())
+    if h.id == 1 and h.op == OP_WRITE
+        let off = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "off", 0 - 1)
+        let d = smpcbor.find(var s.rx, SMP_HDR_BYTES, "data")
+        if off < 0 or not d.found or d.major != MAJOR_BYTES
+            return smprsp.error(var s.tx, h, true, EINVAL)
+        if off == 0 and smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "image", 0) == 1
+            return smpdata.upload(data_store, var s, h, true)
+        if off > 0 and s.up.target == 1
+            return smpdata.upload(data_store, var s, h, false)
+        if off == 0
+            smpdata.release(data_store, var s)
+    if h.id == 5 and h.op == OP_WRITE
+        smpdata.release(data_store, var s)
+    handle(img, var s, h)

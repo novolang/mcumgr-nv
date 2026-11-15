@@ -1,0 +1,345 @@
+// nvfs_tests: the file group of SMP over a novofs volume.
+//
+//   novo test tests/nvfs_tests.nv
+//
+// The volume is on smpflash.nv's data region in RAM: 64 blocks of 512 bytes.  An upload is gathered in
+// `max_file_bytes` and written with one `file_write` when its last piece arrives, so the volume holds the old file or
+// the new one whole, and a file that is cut short or too large leaves it as it was.
+
+use std.test
+use std.bytes
+use bootram
+use crc
+use smphdr
+use smphdr.{ Span }
+use smpcbor
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpfs
+use smpnvfs
+use smpflash
+use smpreq
+use nvfs
+use smpflash.{ RamBlocks }
+
+var s   = smpstate.session()
+var ram = bootram.ram_slots(256, 64)
+var seq = 0
+var vol: Volume<RamBlocks> = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(256, 64)
+    smpboot.set_policy(256, 1, 1, 0)
+    s = smpstate.session()
+    seq = 0
+    vol = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+    smpnvfs.hold(false)
+
+fn next_seq() -> Int [mutate]
+    seq = (seq + 1) & 0xFF
+    seq
+
+fn call(n: Int) -> Int [mutate]
+    smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, var s, n)
+
+fn data(n: Int, salt: Int) -> Bytes
+    var out: [Int] = []
+    for i in 0..n
+        list.push(out, (i * 3 + salt) & 0xFF)
+    bytes.from_byte_list(out)
+
+// Sends `file` as `name`, `chunk` bytes at a time, the way a client does.  Answers the code of the last response.
+fn upload(name: Str, file: Bytes, chunk: Int) -> Int [mutate]
+    var off = 0
+    var rc = 0
+    for _r in 0..2000
+        if off < bytes.len(file) or off == 0 and bytes.len(file) == 0
+            var n = bytes.len(file) - off
+            if n > chunk
+                n = chunk
+            let m = smpreq.fs_upload(var s.rx, next_seq(), 0, name, file, off, n)
+            let t = call(m)
+            rc = smpreq.rc_of(var s.tx)
+            if rc != 0
+                return rc
+            off = smpreq.uint_of(var s.tx, "off", off)
+            if bytes.len(file) == 0
+                return rc
+    rc
+
+// The file `path` as the volume holds it, read directly.
+fn held(path: Str) -> Bytes [mutate]
+    var out: [Int] = []
+    let size = vol.file_size(path)
+    var off = 0
+    for _r in 0..64
+        if off < size
+            var piece: nvfs.Buf = Vec.new()
+            var n = size - off
+            if n > 512
+                n = 512
+            let rc = vol.file_read_at(path, off, n, var piece)
+            for i in 0..piece.len()
+                list.push(out, piece[i] as Int)
+            off = off + n
+    bytes.from_byte_list(out)
+
+fn same(a: Bytes, b: Bytes) -> Bool
+    if bytes.len(a) != bytes.len(b)
+        return false
+    for i in 0..bytes.len(a)
+        if bytes.byte_at(a, i) != bytes.byte_at(b, i)
+            return false
+    true
+
+@test
+fn test_a_file_is_uploaded_in_pieces_and_read_back_from_the_volume() [io, mutate]
+    fresh()
+    test.assert(vol.mkdir("/etc") == EOk)
+    let file = data(700, 5)
+    test.assert_eq(upload("/etc/config", file, 150), 0)
+    test.assert(same(held("/etc/config"), file))
+
+    test.case("the status, the download in pieces and the checksum are the volume's")
+    let n = smpreq.fs_status(var s.rx, next_seq(), 0, "/etc/config")
+    let t = call(n)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 700)
+    var off = 0
+    var got: [Int] = []
+    for _r in 0..100
+        if off < 700
+            let m = smpreq.fs_download(var s.rx, next_seq(), 0, "/etc/config", off)
+            let t2 = call(m)
+            test.assert_eq(smpreq.rc_of(var s.tx), 0)
+            test.assert_eq(smpreq.uint_of(var s.tx, "len", 0), 700)
+            let d = smpcbor.find(var s.tx, SMP_HDR_BYTES, "data")
+            for i in 0..d.arg
+                list.push(got, s.tx[d.at + i] as Int)
+            off = off + d.arg
+    test.assert(same(bytes.from_byte_list(got), file))
+    let h = smpreq.fs_hash(var s.rx, next_seq(), 0, "/etc/config", "crc32", 0, 0 - 1)
+    let t3 = call(h)
+    test.assert_eq(smpreq.uint_of(var s.tx, "output", 0 - 1), crc.crc32().checksum(file))
+
+    test.case("a file written again replaces the old one whole")
+    let shorter = data(90, 7)
+    test.assert_eq(upload("/etc/config", shorter, 40), 0)
+    test.assert(same(held("/etc/config"), shorter))
+    test.assert_eq(upload("/etc/empty", data(0, 0), 40), 0)
+    test.assert_eq(vol.file_size("/etc/empty"), 0)
+
+@test
+fn test_a_file_cut_short_or_too_large_leaves_the_volume_as_it_was() [io, mutate]
+    fresh()
+    let keep = data(300, 9)
+    test.assert_eq(upload("/keep", keep, 100), 0)
+
+    test.case("half a file is nothing yet")
+    let half = data(500, 1)
+    let a = smpreq.fs_upload(var s.rx, next_seq(), 0, "/keep", half, 0, 200)
+    let t = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert(same(held("/keep"), keep))
+    let b = smpreq.fs_status(var s.rx, next_seq(), 0, "/keep")
+    let t2 = call(b)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 300)
+
+    test.case("a file larger than max_file_bytes is refused at its first piece")
+    let big = data(mcumgr_nv.CONFIG.MAX_FILE_BYTES + 1, 2)
+    let c = smpreq.fs_upload(var s.rx, next_seq(), 0, "/keep", big, 0, 100)
+    let t3 = call(c)
+    test.assert_eq(smpreq.rc_of(var s.tx), EMSGSIZE)
+    test.assert(same(held("/keep"), keep))
+    test.assert_eq(upload("/full", data(mcumgr_nv.CONFIG.MAX_FILE_BYTES, 4), 200), 0)
+    test.assert_eq(vol.file_size("/full"), mcumgr_nv.CONFIG.MAX_FILE_BYTES)
+
+    test.case("a path of 65 bytes is too long")
+    var long = ""
+    for _i in 0..65
+        long = long + "n"
+    let d = smpreq.fs_upload(var s.rx, next_seq(), 0, long, keep, 0, 100)
+    let t4 = call(d)
+    test.assert_eq(smpreq.rc_of(var s.tx), EMSGSIZE)
+
+    test.case("a piece for another name, at another offset or past the end is refused")
+    test.assert_eq(upload("/part", data(10, 1), 5), 0)
+    let e = smpreq.fs_upload(var s.rx, next_seq(), 0, "/a", half, 0, 100)
+    let t5 = call(e)
+    let f = smpreq.fs_upload(var s.rx, next_seq(), 0, "/b", half, 100, 100)
+    let t6 = call(f)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    let g = smpreq.fs_upload(var s.rx, next_seq(), 0, "/a", half, 50, 100)
+    let t7 = call(g)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    let k = smpreq.fs_upload(var s.rx, next_seq(), 0, "/a", half, 100, 500)
+    let t8 = call(k)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    let l0 = smpreq.fs_upload(var s.rx, next_seq(), 0, "/a", half, 100, 450)
+    let t9a = call(l0)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    let l = smpreq.fs_upload(var s.rx, next_seq(), 0, "/a", half, 100, 50)
+    let t9 = call(l)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let q = smpreq.fs_upload(var s.rx, next_seq(), 0, "/ab", half, 150, 50)
+    let t10 = call(q)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+@test
+fn test_the_codes_of_a_volume_that_refuses_are_the_codes_of_smp() [io, mutate]
+    fresh()
+    test.assert(vol.mkdir("/dir") == EOk)
+    test.assert_eq(upload("/file", data(10, 1), 10), 0)
+
+    test.case("a name that is not there")
+    let a = smpreq.fs_download(var s.rx, next_seq(), 0, "/absent", 0)
+    let t = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    let b = smpreq.fs_status(var s.rx, next_seq(), 0, "/dir")
+    let t2 = call(b)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    test.assert_eq(upload("/missing/f", data(10, 1), 10), ENOENT)
+
+    test.case("a directory is no file to write, and a file is no directory")
+    test.assert_eq(upload("/dir", data(10, 1), 10), EINVAL)
+    test.assert_eq(upload("/file/x", data(10, 1), 10), EINVAL)
+
+    test.case("a name too long for the volume, which was made for names of 16 bytes")
+    let cfg = nvfs.FsConfig { block_cycles: 100, cache_size: 256, lookahead_size: 16, name_max: 16,
+                              file_max: 2147483647, inline_max: 128 }
+    vol = nvfs.mount_with(smpflash.ram_blocks(), cfg, true)
+    test.assert_eq(upload("/this-name-is-longer-than-sixteen", data(10, 1), 10), EINVAL)
+    test.assert_eq(upload("/short", data(10, 1), 10), 0)
+    fresh()
+    test.assert(vol.mkdir("/dir") == EOk)
+    test.assert_eq(upload("/file", data(10, 1), 10), 0)
+
+    test.case("a read outside the file")
+    let c = smpreq.fs_download(var s.rx, next_seq(), 0, "/file", 11)
+    let t3 = call(c)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    var out: SmpBuf = Vec.new()
+    s.rx.clear()
+    smpcbor.put_text(var s.rx, "/file")
+    let nm = Span { at: 1, n: 5 }
+    test.assert_eq(smpnvfs.read(vol, var s.rx, nm, 8, 5, var out), EINVAL)
+    test.assert_eq(smpnvfs.read(vol, var s.rx, nm, 0 - 1, 5, var out), EINVAL)
+    test.assert_eq(smpnvfs.read(vol, var s.rx, Span { at: 1, n: 4 }, 0, 1, var out), ENOENT)
+    test.assert_eq(smpnvfs.read(vol, var s.rx, nm, 0, 10, var out), 0)
+    test.assert_eq(out.len(), 10)
+    test.assert_eq(smpnvfs.size(vol, var s.rx, nm), 10)
+
+    test.case("a read longer than the buffer of a read is made in pieces, and a read that fails is an unknown error")
+    test.assert_eq(upload("/long", data(700, 3), 150), 0)
+    s.rx.clear()
+    smpcbor.put_text(var s.rx, "/long")
+    var big: SmpBuf = Vec.new()
+    let ln = Span { at: 1, n: 5 }
+    test.assert_eq(smpnvfs.read(vol, var s.rx, ln, 0, 700, var big), 0)
+    // The buffer holds 512 bytes: the read is made in two pieces and the second is cut at the buffer's end.
+    test.assert_eq(big.len(), 512)
+    test.assert_eq(big[511] as Int, (511 * 3 + 3) & 0xFF)
+    var none: SmpBuf = Vec.new()
+    var unknown = false
+    for k in 0..40
+        vol = nvfs.mount(smpflash.RamBlocks { id: 0 })
+        smpflash.fail_reads_after(k)
+        if smpnvfs.read(vol, var s.rx, ln, 0, 10, var none) == EUNKNOWN
+            unknown = true
+        smpflash.fail_reads_after(0 - 1)
+    test.assert(unknown)
+
+    test.case("a volume that is away has no size and no file")
+    smpnvfs.hold(true)
+    test.assert_eq(smpnvfs.size(vol, var s.rx, ln), 0 - 1)
+    test.assert_eq(smpnvfs.read(vol, var s.rx, ln, 0, 10, var none), ENOENT)
+    smpnvfs.hold(false)
+
+@test
+fn test_a_full_volume_is_out_of_memory_and_a_failing_flash_is_unknown() [io, mutate]
+    fresh()
+    var rc = 0
+    var written = 0
+    for k in 0..60
+        if rc == 0
+            rc = upload("/f${k}", data(1000, k), 250)
+            if rc == 0
+                written = written + 1
+    test.assert_eq(rc, ENOMEM)
+    test.assert(written > 10)
+
+    test.case("the files that were written stay")
+    test.assert(same(held("/f0"), data(1000, 0)))
+
+    test.case("a flash that fails is an unknown error")
+    fresh()
+    smpflash.schedule_cut(1, 0 - 1)
+    test.assert_eq(upload("/x", data(40, 1), 40), EUNKNOWN)
+    smpflash.power_on()
+    let m = smpreq.fs_download(var s.rx, next_seq(), 0, "/x", 0)
+    let t = call(m)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+
+@test
+fn test_a_volume_that_is_away_serves_no_file() [io, mutate]
+    fresh()
+    test.assert_eq(upload("/a", data(10, 1), 10), 0)
+    smpnvfs.hold(true)
+    test.assert(smpnvfs.away())
+    let m = smpreq.fs_download(var s.rx, next_seq(), 0, "/a", 0)
+    let t = call(m)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    let n = smpreq.fs_status(var s.rx, next_seq(), 0, "/a")
+    let t2 = call(n)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    test.assert_eq(upload("/b", data(10, 1), 10), EBUSY)
+
+    test.case("a volume that comes back serves the file again, and an upload in progress is lost")
+    smpnvfs.hold(false)
+    test.assert(not smpnvfs.away())
+    let n2 = smpreq.fs_status(var s.rx, next_seq(), 0, "/a")
+    let t3 = call(n2)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 10)
+    let half = data(100, 1)
+    let a = smpreq.fs_upload(var s.rx, next_seq(), 0, "/c", half, 0, 40)
+    let t4 = call(a)
+    smpnvfs.hold(true)
+    smpnvfs.hold(false)
+    let b = smpreq.fs_upload(var s.rx, next_seq(), 0, "/c", half, 40, 60)
+    let t5 = call(b)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    test.assert_eq(vol.file_size("/c"), 0 - 1)
+
+@test
+fn test_every_printable_ascii_byte_is_spelled_in_a_path_and_nothing_else_is() [io, mutate]
+    fresh()
+    // The 94 printable bytes but the slash, in two names.
+    var first = "/"
+    var second = "/"
+    for c in 0x20..0x7F
+        if c != '/'
+            if c < 0x50
+                first = first + str.from_char(c)
+            else
+                second = second + str.from_char(c)
+    test.assert_eq(upload(first, data(10, 1), 10), 0)
+    test.assert_eq(upload(second, data(20, 2), 20), 0)
+    test.assert_eq(vol.file_size(first), 10)
+    test.assert_eq(vol.file_size(second), 20)
+    let a = smpreq.fs_status(var s.rx, next_seq(), 0, first)
+    let t = call(a)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 10)
+
+    test.case("a name with a byte that is not printable ASCII is no path")
+    test.assert_eq(upload("/caf\u{e9}", data(10, 1), 10), EINVAL)
+    let m = smpreq.fs_download(var s.rx, next_seq(), 0, "/caf\u{e9}", 0)
+    let t2 = call(m)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    let n = smpreq.fs_status(var s.rx, next_seq(), 0, "/tab\there")
+    let t3 = call(n)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    s.rx.clear()
+    smpcbor.put_text(var s.rx, "/caf\u{e9}")
+    var out: SmpBuf = Vec.new()
+    test.assert_eq(smpnvfs.read(vol, var s.rx, Span { at: 1, n: 6 }, 0, 0, var out), ENOENT)

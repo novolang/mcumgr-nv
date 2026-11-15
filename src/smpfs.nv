@@ -8,10 +8,17 @@
 //              file's length; write: the bytes under `data` at `off`, with
 //              `len`, the length of the whole file, in the request at `off` 0
 //   1  status  read: the length of the file `name`
+//   2  hash    read: the CRC-32 of `len` bytes of the file `name` from `off`
+//              (the whole file when they are absent), as the integer `output`
+//   3  types   read: the hash types the server computes, `crc32` alone
 //   4  close   write: closes the handles of a transfer that stalled; the
 //              server holds none, so it answers an empty map
 //
-// The commands hash and supported types answer ENOTSUP.
+// The checksum is CRC-32 of the ZIP and Ethernet family (reflected
+// polynomial 0xEDB88320, start and final xor 0xFFFFFFFF), which Zephyr's
+// file group calls `crc32`.  The server reads the file in pieces of at most
+// 512 bytes through the store and holds no state.  A request for `sha256`
+// answers ENOTSUP and any other type EINVAL.
 //
 // The device is a `FileStore`: it looks a name up in the request buffer and
 // reads or writes the bytes.  A download answers at most `chunk_bytes`
@@ -105,6 +112,89 @@ fn upload<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, e]
     smpcbor.put_uint(var s.tx, "off", off + data.arg)
     smprsp.finish(var s.tx)
 
+// The bytes a checksum reads from the store at a time.
+const HASH_PIECE_BYTES = 512
+
+// One byte `b` into the running CRC-32 `c`, bit by bit: the loop needs no
+// table, and a table of 256 words would cost more flash than it saves.
+fn crc32_step(c: Int, b: Int) -> Int
+    var v = (c ^ (b & 0xFF)) & 0xFFFFFFFF
+    for _k in 0..8
+        if (v & 1) == 1
+            v = (v >> 1) ^ 0xEDB88320
+        else
+            v = v >> 1
+    v
+
+// Whether the text under `type` of the request is `want`.
+fn type_is(var s: Smp, want: Str) -> Bool
+    let f = smpcbor.find(var s.rx, SMP_HDR_BYTES, "type")
+    if not f.found or f.major != MAJOR_TEXT or f.arg != str.len(want)
+        return false
+    for i in 0..f.arg
+        if (s.rx[f.at + i] as Int) != str.byte_at_or(want, i, 0)
+            return false
+    true
+
+// The response to a hash request: the CRC-32 of the bytes asked for.
+fn hash<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, e]
+    let name = name_of(var s)
+    if name.n < 0
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    // The length comes first: a store that holds no file answers here, and a build for it holds none of the checksum.
+    let total = files.file_len(var s.rx, name)
+    if total < 0
+        return smprsp.error(var s.tx, h, true, ENOENT)
+    if smpcbor.has(var s.rx, SMP_HDR_BYTES, "type", MAJOR_TEXT) and not type_is(var s, "crc32")
+        if type_is(var s, "sha256")
+            return smprsp.error(var s.tx, h, true, ENOTSUP)
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    let off = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "off", 0)
+    var n = smpcbor.uint_or(var s.rx, SMP_HDR_BYTES, "len", total - off)
+    if off > total or n < 0 or off + n > total
+        return smprsp.error(var s.tx, h, true, EINVAL)
+    var piece = HASH_PIECE_BYTES
+    if piece > s.tx.capacity()
+        // cov: skip — runs only with smp_buf_bytes below 512, under the schema's min_build, where the suites send more than the buffer holds
+        piece = s.tx.capacity()
+    var c = 0xFFFFFFFF
+    var at = off
+    // One read for each piece, the last one short.
+    for _k in 0..(n + piece - 1) / piece
+        var m = off + n - at
+        if m > piece
+            m = piece
+        s.tx.clear()
+        let rc = files.file_read(var s.rx, name, at, m, var s.tx)
+        if rc != EOK
+            return smprsp.error(var s.tx, h, true, rc)
+        for i in 0..m
+            c = crc32_step(c, s.tx[i] as Int)
+        at = at + m
+    smprsp.begin(var s.tx, h)
+    var pairs = 3
+    if off != 0
+        pairs = 4
+    smpcbor.put_head(var s.tx, MAJOR_MAP, pairs)
+    smpcbor.put_str(var s.tx, "type", "crc32")
+    if off != 0
+        smpcbor.put_uint(var s.tx, "off", off)
+    smpcbor.put_uint(var s.tx, "len", n)
+    smpcbor.put_uint(var s.tx, "output", c ^ 0xFFFFFFFF)
+    smprsp.finish(var s.tx)
+
+// The response to a supported types request: `crc32`, a number (format 0, Zephyr's numerical) of 4 bytes.
+fn types(var s: Smp, h: SmpHdr) -> Int [mutate]
+    smprsp.begin(var s.tx, h)
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+    smpcbor.put_text(var s.tx, "types")
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 1)
+    smpcbor.put_text(var s.tx, "crc32")
+    smpcbor.put_head(var s.tx, MAJOR_MAP, 2)
+    smpcbor.put_uint(var s.tx, "format", 0)
+    smpcbor.put_uint(var s.tx, "size", 4)
+    smprsp.finish(var s.tx)
+
 fn status<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, e]
     let name = name_of(var s)
     if name.n < 0
@@ -125,6 +215,10 @@ pub fn handle<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, 
         return upload(files, var s, h)
     if h.id == 1 and h.op == OP_READ
         return status(files, var s, h)
+    if h.id == 2 and h.op == OP_READ
+        return hash(files, var s, h)
+    if h.id == 3 and h.op == OP_READ
+        return types(var s, h)
     if h.id == 4 and h.op == OP_WRITE
         return smprsp.error(var s.tx, h, true, EOK)
     smprsp.error(var s.tx, h, true, ENOTSUP)

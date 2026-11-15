@@ -247,6 +247,13 @@ fn chunk_of(want: Int) -> Int
 @tier(app)
 pub fn image_upload<W: Wire[e]>(w: W, file: Bytes, chunk: Int, ms: Int,
                                 tries: Int) -> Int [io, e, mutate]
+    image_upload_to(w, 0, file, chunk, ms, tries)
+
+// `image_upload` for the image `image`: 0 is the firmware, 1 the data region, whose file is the one
+// `novofs-tools mk --target` wrote.
+@tier(app)
+pub fn image_upload_to<W: Wire[e]>(w: W, image: Int, file: Bytes, chunk: Int, ms: Int,
+                                   tries: Int) -> Int [io, e, mutate]
     let total = bytes.len(file)
     let sha = bytes.zeros(0)
     var off = 0
@@ -256,7 +263,7 @@ pub fn image_upload<W: Wire[e]>(w: W, file: Bytes, chunk: Int, ms: Int,
             var n = total - off
             if n > chunk_of(chunk)
                 n = chunk_of(chunk)
-            let m = smpreq.image_upload(var req, next_seq(), 0, file, off, n, sha, false)
+            let m = smpreq.image_upload_to(var req, next_seq(), 0, image, file, off, n, sha, false)
             let rc = check(exchange(w, m, ms, tries))
             if rc != 0
                 return rc
@@ -288,6 +295,38 @@ pub fn fs_upload<W: Wire[e]>(w: W, name: Str, file: Bytes, ms: Int,
                 return 0
             off = at
     0
+
+// Prints the length of the file `name` of the server.
+@tier(app)
+pub fn fs_status<W: Wire[e]>(w: W, name: Str, ms: Int, tries: Int) -> Int [io, e, mutate]
+    let n = smpreq.fs_status(var req, next_seq(), 0, name)
+    let rc = check(exchange(w, n, ms, tries))
+    if rc == 0
+        println("${name}: ${smpreq.uint_of(var rsp, "len", 0)} bytes")
+    rc
+
+// Prints the CRC-32 of the file `name` of the server, as eight hexadecimal digits.
+@tier(app)
+pub fn fs_hash<W: Wire[e]>(w: W, name: Str, ms: Int, tries: Int) -> Int [io, e, mutate]
+    let n = smpreq.fs_hash(var req, next_seq(), 0, name, "crc32", 0, 0 - 1)
+    let rc = check(exchange(w, n, ms, tries))
+    if rc == 0
+        let v = smpreq.uint_of(var rsp, "output", 0)
+        var hex = ""
+        for i in 0..8
+            let d = (v >> (4 * (7 - i))) & 15
+            if d < 10
+                hex = hex + str.from_int(d)
+            else
+                hex = hex + str.from_char('a' + d - 10)
+        println("${name}: crc32 ${hex} over ${smpreq.uint_of(var rsp, "len", 0)} bytes")
+    rc
+
+// Asks the server to close the files of a transfer that stalled.
+@tier(app)
+pub fn fs_close<W: Wire[e]>(w: W, ms: Int, tries: Int) -> Int [e, mutate]
+    let n = smpreq.fs_close(var req, next_seq(), 0)
+    check(exchange(w, n, ms, tries))
 
 // Downloads the file `name` of the server.  Answers the code and, in `got`'s
 // place, writes the bytes to `path`.

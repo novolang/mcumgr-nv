@@ -1,0 +1,202 @@
+// smpflash: a data region in RAM, with power-cut injection.
+//
+// `RamBlocks` is a novofs `Flash` device of 64 blocks of 512 bytes, programmed in pages of 16, which is the geometry of
+// the nRF54LM20 DK's data region.  It keeps the rules of NOR flash: a program clears bits and an erase sets a block to
+// 0xFF.  `RamData` is the `DataStore` over the same cells, for the tests of the data image and for the host server.
+//
+// The power can be cut after a chosen number of programs and erases (`schedule_cut`).  The operation that meets the
+// cut does not complete, apart from the first `tear` bytes of a program or the first half of an erase when `tear` is
+// not negative, and every operation after it fails until `power_on`.
+//
+// `RamData.unmount` answers true unless `refuse_unmount` was called, and takes the volume away from smpnvfs.nv;
+// `remount` gives it back.  The counts of both are kept for the tests.
+
+use nvfs
+use smphdr
+use smpstate
+use smpdata
+use smpnvfs
+
+// The geometry of the device.
+pub const RAM_UNIT = 512
+pub const RAM_BLOCKS = 64
+pub const RAM_PAGE = 16
+
+var cells: Vec[u8; 32768] = Vec.new()
+var cut_left              = 0 - 1
+var cut_tear              = 0 - 1
+var op_count              = 0
+var busy                  = false
+var reads_left            = 0 - 1
+var unmounts              = 0
+var remounts              = 0
+
+// The device, every byte erased and no cut scheduled.
+pub @value
+struct RamBlocks
+    id: Int
+
+// A device with every byte erased.
+pub fn ram_blocks() -> RamBlocks [mutate]
+    cells.clear()
+    for _i in 0..RAM_UNIT * RAM_BLOCKS
+        let _ = cells.push(0xFF as u8)
+    cut_left = 0 - 1
+    cut_tear = 0 - 1
+    op_count = 0
+    busy = false
+    reads_left = 0 - 1
+    unmounts = 0
+    remounts = 0
+    RamBlocks { id: 0 }
+
+// Cuts the power at the `k`-th program or erase from now.  `tear` is the number of bytes of a program that land, or
+// -1 for none (an erase that is cut leaves half of its block erased when `tear` is not negative).
+pub fn schedule_cut(k: Int, tear: Int) [mutate]
+    cut_left = k
+    cut_tear = tear
+
+// Gives the power back, with the cells as the cut left them.
+pub fn power_on() [mutate]
+    cut_left = 0 - 1
+
+// Whether the power is off.
+pub fn is_off() -> Bool [mutate]
+    cut_left == 0
+
+// How many programs and erases ran since the device was made.
+pub fn ops() -> Int [mutate]
+    op_count
+
+// The byte at `addr` of the device.
+pub fn peek(addr: Int) -> Int [mutate]
+    cells[addr] as Int
+
+// Sets the byte at `addr`, as a probe writes one.
+pub fn poke(addr: Int, v: Int) [mutate]
+    cells[addr] = v as u8
+
+// Makes `unmount` answer false, as a program whose volume has files open would.
+pub fn refuse_unmount(yes: Bool) [mutate]
+    busy = yes
+
+// Makes every read fail after the next `k` reads, as a device whose reads time out would; a negative `k` ends it.
+pub fn fail_reads_after(k: Int) [mutate]
+    reads_left = k
+
+// How many times the data store was unmounted and mounted again.
+pub fn unmount_count() -> Int [mutate]
+    unmounts
+
+pub fn remount_count() -> Int [mutate]
+    remounts
+
+// Counts an operation against the schedule.  Answers 0 when it runs whole, 1 when it is the one the power cut and 2
+// when the power is off already.
+fn step() -> Int [mutate]
+    if cut_left == 0
+        return 2
+    op_count = op_count + 1
+    if cut_left > 0
+        cut_left = cut_left - 1
+        if cut_left == 0
+            return 1
+    0
+
+fn inside(block: Int, off: Int, len: Int) -> Bool
+    block >= 0 and block < RAM_BLOCKS and off >= 0 and len >= 0 and len <= nvfs.BUF_CAP
+        and off + len <= RAM_UNIT and off % RAM_PAGE == 0 and len % RAM_PAGE == 0
+
+impl nvfs.Flash[mutate] for RamBlocks
+    fn read_size(self) -> Int
+        RAM_PAGE
+
+    fn prog_size(self) -> Int
+        RAM_PAGE
+
+    fn block_size(self) -> Int
+        RAM_UNIT
+
+    fn block_count(self) -> Int
+        RAM_BLOCKS
+
+    fn read(self, block: Int, off: Int, len: Int, var dst: nvfs.Buf) -> Bool [mutate]
+        dst.clear()
+        if reads_left == 0 or not inside(block, off, len)
+            return false
+        if reads_left > 0
+            reads_left = reads_left - 1
+        for i in 0..len
+            let _ = dst.push(cells[block * RAM_UNIT + off + i])
+        true
+
+    fn prog(self, block: Int, off: Int, var src: nvfs.Buf) -> Bool [mutate]
+        if not inside(block, off, src.len())
+            return false
+        let r = step()
+        if r == 2
+            return false
+        var n = src.len()
+        if r == 1
+            n = cut_tear
+            if n > src.len()
+                n = src.len()
+            if n < 0
+                n = 0
+        for i in 0..n
+            let a = block * RAM_UNIT + off + i
+            cells[a] = cells[a] & src[i]
+        r == 0
+
+    fn erase(self, block: Int) -> Bool [mutate]
+        if block < 0 or block >= RAM_BLOCKS
+            return false
+        let r = step()
+        if r == 2
+            return false
+        var n = RAM_UNIT
+        if r == 1
+            n = 0
+            if cut_tear >= 0
+                n = RAM_UNIT / 2
+        for i in 0..n
+            cells[block * RAM_UNIT + i] = 0xFF as u8
+        r == 0
+
+    fn sync(self) -> Bool
+        true
+
+// The data store over the device.
+pub @value
+struct RamData
+    id: Int
+
+impl DataStore[mutate] for RamData
+    fn block_bytes(self) -> Int [mutate]
+        RAM_UNIT
+
+    fn block_count(self) -> Int [mutate]
+        RAM_BLOCKS
+
+    fn page_bytes(self) -> Int [mutate]
+        RAM_PAGE
+
+    fn unmount(self) -> Bool [mutate]
+        if busy
+            return false
+        unmounts = unmounts + 1
+        smpnvfs.hold(true)
+        true
+
+    fn remount(self) [mutate]
+        remounts = remounts + 1
+        smpnvfs.hold(false)
+
+    fn erase(self, block: Int) -> Bool [mutate]
+        RamBlocks { id: 0 }.erase(block)
+
+    fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [mutate]
+        var piece: nvfs.Buf = Vec.new()
+        for i in 0..n
+            let _ = piece.push(buf[from + i])
+        RamBlocks { id: 0 }.prog(block, off, var piece)

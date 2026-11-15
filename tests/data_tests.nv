@@ -1,0 +1,854 @@
+// data_tests: the data region as image 1 of the image group.
+//
+//   novo test tests/data_tests.nv
+//
+// The device is smpflash.nv's: a data region of 64 blocks of 512 bytes in RAM, programmed in pages of 16, whose
+// power can be cut after a chosen number of programs and erases.  An image is what `novofs-tools mk` writes: the
+// bytes of a volume that was made on the same geometry, which the tests make with novofs itself.
+//
+// The first tests check the superblock against the vectors of compiler/test/test_dataimage.ml, the tests of the
+// toolchain's `find_superblock` and `check_image`: the same images, as the first 128 bytes the server holds, and the
+// refusals the toolchain gives are the reasons `check_head` gives.  The one image they disagree on is the one with
+// its superblock in block 1 alone.
+
+use std.test
+use std.bytes
+use bootram
+use crc
+use smphdr
+use smphdr.{ Span }
+use smpcbor
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpfs
+use smpdata
+use smpimg
+use smpnvfs
+use smpflash
+use smpreq
+use smpclient
+use smpcli
+use smpserial
+use std.fs
+use std.process
+use nvfs
+use smpflash.{ RamBlocks }
+
+let UNIT   = 512
+let BLOCKS = 64
+let TOTAL  = 32768
+
+var s   = smpstate.session()
+var ram = bootram.ram_slots(256, 64)
+var seq = 0
+var vol: Volume<RamBlocks> = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+var last_match = false
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(256, 64)
+    smpboot.set_policy(256, 1, 1, 0)
+    s = smpstate.session()
+    seq = 0
+    last_match = false
+    vol = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+    smpnvfs.hold(false)
+
+fn next_seq() -> Int [mutate]
+    seq = (seq + 1) & 0xFF
+    seq
+
+fn call(n: Int) -> Int [mutate]
+    smpsess.handle_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, n)
+
+fn data(n: Int, salt: Int) -> Bytes
+    var out: [Int] = []
+    for i in 0..n
+        list.push(out, (i * 5 + salt + (i >> 7)) & 0xFF)
+    bytes.from_byte_list(out)
+
+// The same bytes as a source for a write to the volume.
+fn src(n: Int, salt: Int) -> [u8]
+    var out: [u8] = []
+    for i in 0..n
+        list.push(out, ((i * 5 + salt + (i >> 7)) & 0xFF) as u8)
+    out
+
+// The cells of the device as an image.
+fn cells() -> Bytes [mutate]
+    var out: [Int] = []
+    for i in 0..TOTAL
+        list.push(out, smpflash.peek(i))
+    bytes.from_byte_list(out)
+
+// Whether the cells of the device are the bytes of `img`.
+fn holds(img: Bytes) -> Bool [mutate]
+    for i in 0..bytes.len(img)
+        if smpflash.peek(i) != (bytes.byte_at(img, i) ?? 0 - 1)
+            return false
+    true
+
+// A volume with some files, as an image: the volume is made on a device of its own and unmounted, and the cells are
+// the image.  `files` files of 40 bytes and one of 2,000, which takes data blocks.
+fn make_image(files: Int, salt: Int, churn: Int) -> Bytes [mutate]
+    let v = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+    test.assert(v.mkdir("/etc") == EOk)
+    for k in 0..files
+        test.assert(v.file_write("/etc/f${k}", src(40, salt + k)) == EOk)
+    test.assert(v.file_write("/big", src(2000, salt)) == EOk)
+    // A volume that has lived: its root pair has been compacted, and the block that was left holds an older generation.
+    for i in 0..churn
+        test.assert(v.file_write("/tmp${i % 3}", src(60, i)) == EOk)
+    let _ = v.unmount()
+    cells()
+
+// Sends `img` as image 1 the way mcumgr does, `chunk` bytes at a time, continuing from the offset each response names.
+// Answers the code of the last response; `last_match` tells whether it carried `match`.
+fn upload_to(image: Int, img: Bytes, chunk: Int, limit: Int) -> Int [mutate]
+    var off = 0
+    var rc = 0
+    last_match = false
+    for _r in 0..limit
+        if off < bytes.len(img)
+            var n = bytes.len(img) - off
+            if n > chunk
+                n = chunk
+            let m = smpreq.image_upload_to(var s.rx, next_seq(), 0, image, img, off, n, bytes.zeros(0), false)
+            let t = call(m)
+            rc = smpreq.rc_of(var s.tx)
+            if rc != 0
+                return rc
+            last_match = smpcbor.bool_or(var s.tx, SMP_HDR_BYTES, "match", false)
+            off = smpreq.uint_of(var s.tx, "off", off)
+    rc
+
+fn upload(img: Bytes, chunk: Int) -> Int [mutate]
+    upload_to(1, img, chunk, 4000)
+
+// The files a volume mounted on the device holds, as a string for comparing.
+fn listing() -> Str [mutate]
+    let v = nvfs.mount(smpflash.RamBlocks { id: 0 })
+    if v.status() != EOk
+        return "(${nvfs.err_str(v.status())})"
+    var out = ""
+    let big = v.file_size("/big")
+    out = out + "big=${big}"
+    var k = 0
+    for _i in 0..8
+        let size = v.file_size("/etc/f${k}")
+        if size >= 0
+            out = out + " f${k}=${size}"
+        k = k + 1
+    out
+
+// ── The check of the first block, against the vectors of the toolchain's tests ──────────────────────
+
+// The head of an image: the first 128 bytes of a block 0 whose revision word is 1 and whose superblock record is at
+// `off`, for blocks of `sb_unit` bytes, `sb_blocks` of them.  The toolchain's test builds the same record.
+fn head(off: Int, sb_unit: Int, sb_blocks: Int) -> Bytes
+    var h: [Int] = []
+    for _i in 0..128
+        list.push(h, 0xFF)
+    h[0] = 1
+    h[1] = 0
+    h[2] = 0
+    h[3] = 0
+    var rec: [Int] = [1, 0, 32, 0, 0x4E, 0x56, 0x46, 0x53]
+    // version 0x00010000, block size, block count, name_max 64, file_max 128, then zeros: 32 bytes of payload.
+    let words = [0x00010000, sb_unit, sb_blocks, 64, 128, 0, 0]
+    for w in words
+        for b in 0..4
+            list.push(rec, (w >> (8 * b)) & 0xFF)
+    for i in 0..rec.len()
+        h[off + i] = rec[i]
+    let c = crc.crc32c().checksum(bytes.from_byte_list(list.take(rec, 36)))
+    for b in 0..4
+        h[off + 36 + b] = (c >> (8 * b)) & 0xFF
+    bytes.from_byte_list(h)
+
+fn page_of(h: Bytes) -> ImgPage
+    var p: ImgPage = Vec.new()
+    for i in 0..bytes.len(h)
+        let _ = p.push((bytes.byte_at(h, i) ?? 0xFF) as u8)
+    p
+
+// check_head of the head `h` for the nRF52832-DK's data region: 8 blocks of 4,096 bytes, pages of 16.
+fn check_832(h: Bytes) -> Int
+    var p = page_of(h)
+    smpdata.check_head(var p, 4096, 8, 16)
+
+// The same for pages of `page` bytes.
+fn check_page(h: Bytes, page: Int) -> Int
+    var p = page_of(h)
+    smpdata.check_head(var p, 4096, 8, page)
+
+@test
+fn test_the_vectors_of_the_toolchains_check_give_the_toolchains_refusals() [io, mutate]
+    test.case("an image for the region")
+    test.assert_eq(check_832(head(16, 4096, 8)), 0)
+
+    test.case("blocks of 1 KB: the toolchain names the block size and the block count")
+    test.assert_eq(check_832(head(16, 1024, 32)), HEAD_BLOCK_SIZE | HEAD_BLOCK_COUNT)
+
+    test.case("four blocks named")
+    test.assert_eq(check_832(head(16, 4096, 4)), HEAD_BLOCK_COUNT)
+
+    test.case("records on 32-byte pages")
+    test.assert_eq(check_832(head(32, 4096, 8)), HEAD_RECORD_START)
+
+    test.case("no filesystem")
+    var zero: [Int] = []
+    for _i in 0..128
+        list.push(zero, 0)
+    test.assert_eq(check_832(bytes.from_byte_list(zero)), HEAD_NO_SUPERBLOCK)
+
+    test.case("a record whose CRC fails")
+    var torn = head(16, 4096, 8)
+    var t: [Int] = []
+    for i in 0..128
+        list.push(t, bytes.byte_at(torn, i) ?? 0)
+    t[30] = 0x78
+    test.assert_eq(check_832(bytes.from_byte_list(t)), HEAD_NO_SUPERBLOCK)
+
+    test.case("the superblock in block 1 alone: the toolchain accepts it, the server holds block 0 only and refuses it")
+    var blank: [Int] = []
+    for _i in 0..128
+        list.push(blank, 0xFF)
+    test.assert_eq(check_832(bytes.from_byte_list(blank)), HEAD_NO_SUPERBLOCK)
+
+    test.case("a page of 32 bytes puts the records at 32")
+    var p = page_of(head(32, 4096, 8))
+    test.assert_eq(smpdata.check_head(var p, 4096, 8, 32), 0)
+    var q = page_of(head(16, 4096, 8))
+    test.assert_eq(smpdata.check_head(var q, 4096, 8, 32), HEAD_RECORD_START)
+
+    test.case("a page below 4 bytes starts the records at 4")
+    var r = page_of(head(4, 4096, 8))
+    test.assert_eq(smpdata.check_head(var r, 4096, 8, 1), 0)
+
+    test.case("other records before the superblock are skipped, a record that runs past the window or a bad one ends the search")
+    // A directory entry record (type 2) of 5 bytes of payload at 16, the superblock after it.
+    var h: [Int] = []
+    for _i in 0..128
+        list.push(h, 0xFF)
+    h[16] = 2
+    h[17] = 0
+    h[18] = 5
+    h[19] = 0
+    for i in 0..5
+        h[20 + i] = 0x61
+    let c = crc.crc32c().checksum(bytes.slice(bytes.from_byte_list(list.take(h, 25)), 16, 25))
+    let crc_bytes = [c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, (c >> 24) & 0xFF]
+    for b in 0..4
+        h[25 + b] = crc_bytes[b]
+    let sb = head(32, 4096, 8)
+    for i in 32..72
+        h[i] = bytes.byte_at(sb, i) ?? 0xFF
+    test.assert_eq(check_page(bytes.from_byte_list(h), 32), 0)
+    h[18] = 120
+    test.assert_eq(check_page(bytes.from_byte_list(h), 32), HEAD_NO_SUPERBLOCK)
+    h[18] = 5
+    h[26] = 0
+    test.assert_eq(check_page(bytes.from_byte_list(h), 32), HEAD_NO_SUPERBLOCK)
+
+// ── The upload ──────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn test_an_image_replaces_the_volume_and_the_volume_mounts_again() [io, mutate]
+    let img = make_image(3, 7, 0)
+    fresh()
+    test.assert(vol.mkdir("/old") == EOk)
+    test.assert(vol.file_write("/old/file", src(300, 1)) == EOk)
+    let before = smpflash.ops()
+
+    test.assert_eq(upload(img, 150), 0)
+    test.assert(last_match)
+    test.assert(holds(img))
+    test.assert_eq(smpflash.unmount_count(), 1)
+    test.assert_eq(smpflash.remount_count(), 1)
+    test.assert(not smpnvfs.away())
+
+    test.case("the volume mounts, and holds the files of the image")
+    test.assert_eq(listing(), "big=2000 f0=40 f1=40 f2=40")
+    let v = nvfs.mount(smpflash.RamBlocks { id: 0 })
+    test.assert_eq(v.file_size("/old/file"), 0 - 1)
+
+    test.case("the erased pieces are not programmed: fewer programs than pieces of the image")
+    // 64 erases, and a program for each run of at most 256 bytes that is not all 0xFF, and the three of the seal.
+    test.assert(smpflash.ops() - before < BLOCKS + 3 + TOTAL / 256)
+
+@test
+fn test_the_pieces_of_a_request_need_not_fall_on_a_block_or_a_page() [io, mutate]
+    let img = make_image(5, 3, 0)
+    for chunk in [1, 37, 201, 333, 400]
+        fresh()
+        smpflash.poke(5000, 0)
+        test.assert_eq(upload_to(1, img, chunk, 40000), 0)
+        test.assert(last_match)
+        test.assert(holds(img))
+
+@test
+fn test_an_image_that_does_not_fit_is_refused_before_anything_is_erased() [io, mutate]
+    let img = make_image(3, 7, 0)
+    fresh()
+    test.assert(vol.file_write("/keep", src(50, 2)) == EOk)
+    let old = cells()
+    let ops = smpflash.ops()
+
+    test.case("half the region")
+    test.assert_eq(upload(bytes.slice(img, 0, TOTAL / 2), 200), EINVAL)
+    test.case("more than the region")
+    test.assert_eq(upload(bytes.concat([img, data(512, 1)]), 200), EINVAL)
+
+    test.case("blocks of 1 KB, 32 of them")
+    var other: [Int] = []
+    for i in 0..TOTAL
+        list.push(other, bytes.byte_at(img, i) ?? 0xFF)
+    // The superblock record is at 16: the block size is the word at 16 + 4 + 8, the count the one after it.
+    other[28] = 0
+    other[29] = 4
+    other[32] = 32
+    let c = crc.crc32c().checksum(bytes.slice(bytes.from_byte_list(list.take(other, 52)), 16, 52))
+    for b in 0..4
+        other[52 + b] = (c >> (8 * b)) & 0xFF
+    test.assert_eq(upload(bytes.from_byte_list(other), 200), EINVAL)
+
+    test.case("no filesystem")
+    test.assert_eq(upload(bytes.zeros(TOTAL), 200), EINVAL)
+
+    test.case("a volume that is not let go")
+    smpflash.refuse_unmount(true)
+    test.assert_eq(upload(img, 200), EBUSY)
+    smpflash.refuse_unmount(false)
+
+    test.case("nothing was erased or programmed, the volume was not taken, and the files are there")
+    test.assert(holds(old))
+    test.assert_eq(smpflash.ops(), ops)
+    test.assert_eq(smpflash.unmount_count(), 0)
+    test.assert_eq(smpflash.remount_count(), 0)
+    test.assert_eq(vol.file_size("/keep"), 50)
+
+@test
+fn test_a_request_out_of_order_is_answered_with_the_offset_expected() [io, mutate]
+    let img = make_image(2, 1, 0)
+    fresh()
+    let m = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, 0, 300, bytes.zeros(0), false)
+    let t = call(m)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 300)
+
+    test.case("a repeated piece and a piece ahead of the offset change nothing")
+    let again = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, 100, 200, bytes.zeros(0), false)
+    let t2 = call(again)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 300)
+    let ahead = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, 400, 200, bytes.zeros(0), false)
+    let t3 = call(ahead)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 300)
+
+    test.case("a piece past the length of the file")
+    var at = 300
+    for _r in 0..200
+        if at + 300 <= TOTAL - 100
+            let q = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, at, 300, bytes.zeros(0), false)
+            let tq = call(q)
+            at = smpreq.uint_of(var s.tx, "off", at)
+    let over = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, bytes.concat([img, data(300, 1)]), at, TOTAL - at + 100, bytes.zeros(0), false)
+    let t4 = call(over)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), at)
+
+    test.case("a request with no data is refused")
+    let none = smpreq.plain(var s.rx, OP_WRITE, GROUP_IMAGE, 1, next_seq(), 0)
+    let t5 = call(none)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+    test.case("the rest of the file finishes it, and a repeat of the last piece is answered with match")
+    test.assert_eq(upload_to(1, img, 400, 4000), 0)
+    test.assert(last_match)
+    let last = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, TOTAL - 100, 100, bytes.zeros(0), false)
+    let t6 = call(last)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), TOTAL)
+    test.assert(smpcbor.bool_or(var s.tx, SMP_HDR_BYTES, "match", false))
+    test.assert(holds(img))
+
+    test.case("a new first request starts again")
+    let img2 = make_image(1, 9, 0)
+    fresh()
+    test.assert_eq(upload(img2, 300), 0)
+    test.assert(holds(img2))
+
+@test
+fn test_a_second_first_request_lets_the_first_go_and_remounts() [io, mutate]
+    let img = make_image(2, 1, 0)
+    fresh()
+    let m = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, 0, 300, bytes.zeros(0), false)
+    let t = call(m)
+    test.assert_eq(smpflash.unmount_count(), 1)
+    test.assert_eq(smpflash.remount_count(), 0)
+    test.assert(smpnvfs.away())
+
+    test.case("a first request of the firmware takes the data upload down and gives the volume back")
+    let fw = smpreq.image_upload_to(var s.rx, next_seq(), 0, 0, data(10, 1), 0, 10, bytes.zeros(0), false)
+    let t2 = call(fw)
+    test.assert_eq(smpflash.remount_count(), 1)
+    test.assert(not smpnvfs.away())
+
+    test.case("a first request of the data region while one is in progress remounts and begins again")
+    let a = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, 0, 300, bytes.zeros(0), false)
+    let t3 = call(a)
+    let b = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, 0, 300, bytes.zeros(0), false)
+    let t4 = call(b)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 300)
+    test.assert_eq(smpflash.unmount_count(), 3)
+    test.assert_eq(smpflash.remount_count(), 2)
+
+    test.case("an erase of the second slot also gives the volume back")
+    let e = smpreq.image_erase(var s.rx, next_seq(), 0)
+    let t5 = call(e)
+    test.assert_eq(smpflash.remount_count(), 3)
+    test.assert(not smpnvfs.away())
+
+    test.case("a request that finds no data upload in progress leaves the volume alone")
+    let e2 = smpreq.image_erase(var s.rx, next_seq(), 0)
+    let t6 = call(e2)
+    test.assert_eq(smpflash.remount_count(), 3)
+
+@test
+fn test_the_group_says_image_1_has_no_state_and_a_size() [io, mutate]
+    fresh()
+    test.case("a state write that names image 1 is not supported")
+    s.rx.clear()
+    smphdr.hdr_put(var s.rx, smphdr.hdr(OP_WRITE, 0, 0, GROUP_IMAGE, next_seq(), 0))
+    smpcbor.put_head(var s.rx, MAJOR_MAP, 2)
+    smpcbor.put_uint(var s.rx, "image", 1)
+    smpcbor.put_bool(var s.rx, "confirm", true)
+    smphdr.hdr_set_len(var s.rx, s.rx.len() - SMP_HDR_BYTES)
+    let t = call(s.rx.len())
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
+
+    test.case("the slot information lists the region")
+    let n = smpreq.plain(var s.rx, OP_READ, GROUP_IMAGE, 6, next_seq(), 0)
+    let t2 = call(n)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let images = smpcbor.find(var s.tx, SMP_HDR_BYTES, "images")
+    test.assert_eq(images.major, MAJOR_ARRAY)
+    test.assert_eq(images.arg, 2)
+    // The elements hold arrays, which the flat reader steps over, so the response is read for its text: the key
+    // `max_image_size` is in both elements, and 32,768 follows the second as the 16-bit head 0x19 0x80 0x00.
+    var seen = 0
+    var second = 0 - 1
+    for i in 0..s.tx.len() - 14
+        var same = true
+        for k in 0..14
+            if (s.tx[i + k] as Int) != str.byte_at_or("max_image_size", k, 0 - 1)
+                same = false
+        if same
+            seen = seen + 1
+            second = i + 14
+    test.assert_eq(seen, 2)
+    test.assert_eq(s.tx[second] as Int, 0x19)
+    test.assert_eq(s.tx[second + 1] as Int, TOTAL >> 8)
+    test.assert_eq(s.tx[second + 2] as Int, TOTAL & 0xFF)
+
+    test.case("the image list has the firmware alone")
+    let l = smpreq.image_list(var s.rx, next_seq(), 0)
+    let t3 = call(l)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+
+    test.case("a device with no data region lists one image and refuses image 1")
+    let m = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, data(100, 1), 0, 100, bytes.zeros(0), false)
+    let t4 = smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), NoFiles { id: 0 }, var s, m)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
+    let k = smpreq.plain(var s.rx, OP_READ, GROUP_IMAGE, 6, next_seq(), 0)
+    let t5 = smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), NoFiles { id: 0 }, var s, k)
+    test.assert_eq(smpcbor.find(var s.tx, SMP_HDR_BYTES, "images").arg, 1)
+
+    test.case("the stub of no data region answers what it was made to")
+    let nd = NoData { id: 0 }
+    var page: ImgPage = Vec.new()
+    test.assert_eq(nd.block_bytes() + nd.block_count() + nd.page_bytes(), 0)
+    test.assert(not nd.unmount())
+    nd.remount()
+    test.assert(not nd.erase(0))
+    test.assert(not nd.program(0, 0, var page, 0, 0))
+
+// A device whose geometry the server does not program: blocks of 100 bytes.
+@value
+struct Odd
+    id: Int
+
+impl DataStore[mutate] for Odd
+    fn block_bytes(self) -> Int [mutate]
+        100
+
+    fn block_count(self) -> Int [mutate]
+        8
+
+    fn page_bytes(self) -> Int [mutate]
+        16
+
+    fn unmount(self) -> Bool [mutate]
+        true
+
+    fn remount(self) [mutate]
+        ()
+
+    fn erase(self, block: Int) -> Bool [mutate]
+        true
+
+    fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [mutate]
+        true
+
+@test
+fn test_a_geometry_the_server_does_not_program_is_not_supported() [io, mutate]
+    fresh()
+    let m = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, data(800, 1), 0, 100, bytes.zeros(0), false)
+    let t = smpsess.handle_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, Odd { id: 0 }, var s, m)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
+
+// ── Failures of the flash, and the first test: what a cut upload leaves ─────────────────────────────
+
+@test
+fn test_a_flash_that_refuses_an_erase_or_a_program_is_an_unknown_error_and_the_volume_comes_back() [io, mutate]
+    let img = make_image(2, 5, 0)
+    for k in [1, 10, 64, 70, 76]
+        fresh()
+        smpflash.schedule_cut(k, 0 - 1)
+        let rc = upload(img, 200)
+        test.assert_eq(rc, EUNKNOWN)
+        test.assert_eq(smpflash.remount_count(), 1)
+        test.assert(not smpnvfs.away())
+        smpflash.power_on()
+
+// What `mount_with(dev, cfg, true)` makes of the region after a cut at the `k`-th operation of an upload, tearing the
+// operation that is cut after `tear` bytes: 0 when the old volume is still there whole, 1 when the region was
+// formatted and holds an empty volume, 2 when the new volume is there whole, 3 for anything else.
+fn after_cut(img: Bytes, k: Int, tear: Int, churn: Int) -> Int [mutate]
+    fresh()
+    test.assert(vol.mkdir("/old") == EOk)
+    test.assert(vol.file_write("/old/file", src(300, 1)) == EOk)
+    test.assert(vol.file_write("/old/other", src(900, 2)) == EOk)
+    test.assert(vol.file_write("/old/third", src(300, 3)) == EOk)
+    // A volume that has lived: the root's pair has been compacted, so its other block holds an older generation.
+    for i in 0..churn
+        test.assert(vol.file_write("/tmp${i % 3}", src(60, i)) == EOk)
+    smpflash.schedule_cut(k, tear)
+    let rc = upload(img, 200)
+    smpflash.power_on()
+    let v = nvfs.mount_with(smpflash.RamBlocks { id: 0 }, nvfs.default_config(), true)
+    if v.status() != EOk
+        return 3
+    if v.file_size("/big") == 2000 and v.file_size("/etc/f0") == 40
+        return 2
+    if v.file_size("/old/file") == 300 and v.file_size("/old/other") == 900 and v.file_size("/old/third") == 300
+        return 0
+    if v.file_size("/old/file") < 0 and v.file_size("/old/other") < 0 and v.file_size("/big") < 0
+        return 1
+    3
+
+var n_kept      = 0
+var n_formatted = 0
+var n_whole     = 0
+var n_other     = 0
+var first_other = 0
+
+// Cuts the upload of `img` at each of its operations in turn, `n` of them and one beyond, and counts what the next
+// mount finds.
+fn survey(img: Bytes, n: Int, tear: Int, churn: Int) [mutate]
+    n_kept = 0
+    n_formatted = 0
+    n_whole = 0
+    n_other = 0
+    first_other = 0
+    for k in 1..n + 2
+        let r = after_cut(img, k, tear, churn)
+        if r == 0
+            n_kept = n_kept + 1
+        else if r == 1
+            n_formatted = n_formatted + 1
+        else if r == 2
+            n_whole = n_whole + 1
+        else
+            if n_other == 0
+                first_other = k
+            n_other = n_other + 1
+
+@test
+fn test_a_cut_upload_is_formatted_by_the_next_mount_with_format_on_empty() [io, mutate]
+    let img = make_image(2, 5, 0)
+    // Count the operations of a whole upload.
+    fresh()
+    let start = smpflash.ops()
+    test.assert_eq(upload(img, 200), 0)
+    let n = smpflash.ops() - start
+    test.assert(n > BLOCKS)
+
+    // Every operation of the upload is cut in turn, the cut operation landing none of its bytes.  The outcome is one
+    // of: the old volume (the cut came before the first block was erased), an empty volume (formatted by the mount),
+    // or the new one (the cut came after the last write).
+    survey(img, n, 0 - 1, 0)
+    println("cut at each of ${n} operations, the volume new: old volume ${n_kept}, formatted ${n_formatted}, new volume ${n_whole}, other ${n_other}")
+    test.assert_eq(n_other, 0)
+    test.assert_eq(n_kept, 1)
+    test.assert_eq(n_formatted, n - 1)
+    test.assert_eq(n_whole, 1)
+
+    test.case("a volume that has lived, whose root pair holds an older generation in its other block")
+    for churn in [40, 41, 42, 43]
+        survey(img, n, 0 - 1, churn)
+        println("cut at each of ${n} operations, the volume lived (${churn} writes): old volume ${n_kept}, formatted ${n_formatted}, new volume ${n_whole}, other ${n_other}, the first other at ${first_other}")
+        test.assert_eq(n_whole, 1)
+
+    test.case("the cut of an erase that lands half its block, and a torn program of 4 and of 8 bytes")
+    for k in [1, 2, 3, 30, 64, 65, 66, 74, 75, 76]
+        let r = after_cut(img, k, 0, 0)
+        test.assert(r != 3)
+        let r2 = after_cut(img, k, 4, 0)
+        test.assert(r2 != 3)
+        let r3 = after_cut(img, k, 8, 0)
+        test.assert(r3 != 3)
+
+    test.case("the word that seals block 0 is the last write: cut before it the region is formatted, and a word of 4 bytes lands whole or not at all")
+    test.assert_eq(after_cut(img, n, 0 - 1, 0), 1)
+    test.assert_eq(after_cut(img, n, 4, 0), 2)
+
+// ── The client, over the serial framing, against the same server ────────────────────────────────
+
+var inbox: [Int] = []
+var at           = 0
+
+@value
+struct SrvPort
+    id: Int
+
+impl SmpPort[mutate] for SrvPort
+    fn take_byte(self) -> Int [mutate]
+        0 - 1
+
+    fn put_byte(self, b: Int) [mutate]
+        list.push(inbox, b)
+
+// A wire to the session of the data region and the volume: what the client sends is fed to the session a byte at a
+// time, as the serial loop of a device does.
+@value
+struct DataLoop
+    id: Int
+
+impl Wire[mutate] for DataLoop
+    fn send(self, data: Bytes) -> Bool [mutate]
+        for i in 0..bytes.len(data)
+            let done = smpsess.feed_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol },
+                                         RamData { id: 0 }, SrvPort { id: 0 }, var s, bytes.byte_at(data, i) ?? 0)
+        true
+
+    fn recv(self, ms: Int) -> Int [mutate]
+        if at < inbox.len()
+            let v = inbox[at]
+            at = at + 1
+            return v
+        0 - 1
+
+fn tmp(name: Str) -> Str
+    "/tmp/mcumgr_nv_data_${process.pid()}_${name}"
+
+@test
+fn test_the_client_sends_a_data_image_and_asks_about_files() [io, fs, net, mutate]
+    let img = make_image(2, 4, 0)
+    fresh()
+    inbox = []
+    at = 0
+    let w = DataLoop { id: 0 }
+    test.assert_eq(smpclient.image_upload_to(w, 1, img, 0, 100, 1), 0)
+    test.assert(holds(img))
+    test.assert_eq(listing(), "big=2000 f0=40 f1=40")
+
+    test.case("the status, the checksum and the close of the file group")
+    fresh()
+    let src_file = tmp("src")
+    test.assert(smpcli.write_file(src_file, img))
+    test.assert_eq(smpcli.command_for(w, ["image", "upload", src_file], 1, 100, 1), 0)
+    // The program mounts its volume again, as a device program does in its `remount`.
+    vol = nvfs.mount(smpflash.RamBlocks { id: 0 })
+    test.assert_eq(smpcli.command(w, ["fs", "status", "/big"], 100, 1), 0)
+    test.assert_eq(smpcli.command(w, ["fs", "status", "/absent"], 100, 1), ENOENT)
+    test.assert_eq(smpcli.command(w, ["fs", "hash", "/big"], 100, 1), 0)
+    test.assert_eq(smpcli.command(w, ["fs", "hash", "/absent"], 100, 1), ENOENT)
+    test.assert_eq(smpcli.command(w, ["fs", "close"], 100, 1), 0)
+    test.assert_eq(smpclient.fs_status(w, "/big", 100, 1), 0)
+    test.assert_eq(smpclient.fs_hash(w, "/big", 100, 1), 0)
+    test.assert_eq(smpclient.fs_close(w, 100, 1), 0)
+
+    test.case("an upload of a file and the image flag of the program")
+    let small = tmp("small")
+    test.assert(smpcli.write_file(small, data(300, 1)))
+    test.assert_eq(smpcli.command(w, ["fs", "upload", small, "/etc/new"], 100, 1), 0)
+    test.assert_eq(smpcli.command(w, ["image", "upload", "/no/such/file"], 100, 1), 1)
+    test.assert_eq(smpcli.command_for(w, ["image", "upload", small], 1, 100, 1), EINVAL)
+    let args = ["--image", "1", "image", "upload", "x"]
+    test.assert_eq(smpcli.words(args).len(), 3)
+    let _ = fs.delete(src_file)
+    let _ = fs.delete(small)
+
+@test
+fn test_an_image_whose_second_block_holds_an_older_generation_is_written_with_that_block_before_the_seal() [io, mutate]
+    let img = make_image(2, 5, 41)
+    // The second block of the image is not blank.
+    var blank = true
+    for i in 0..UNIT
+        if (bytes.byte_at(img, UNIT + i) ?? 0xFF) != 0xFF
+            blank = false
+    test.assert(not blank)
+
+    fresh()
+    let start = smpflash.ops()
+    test.assert_eq(upload(img, 200), 0)
+    test.assert(holds(img))
+    let n = smpflash.ops() - start
+    test.assert_eq(listing(), "big=2000 f0=40 f1=40")
+
+    test.case("the program of the second block's first page fails")
+    fresh()
+    smpflash.schedule_cut(n - 1, 0 - 1)
+    test.assert_eq(upload(img, 200), EUNKNOWN)
+    test.assert_eq(smpflash.remount_count(), 1)
+    smpflash.power_on()
+
+    test.case("the program of the records of block 0 fails")
+    fresh()
+    smpflash.schedule_cut(n - 2, 0 - 1)
+    test.assert_eq(upload(img, 200), EUNKNOWN)
+    smpflash.power_on()
+
+    test.case("a cut at each operation of the last pieces leaves the old volume, a formatted region or the new volume")
+    var kept = 0
+    var formatted = 0
+    var whole = 0
+    for k in n - 6..n + 2
+        let r = after_cut(img, k, 0 - 1, 0)
+        test.assert(r != 3)
+        if r == 0
+            kept = kept + 1
+        else if r == 1
+            formatted = formatted + 1
+        else
+            whole = whole + 1
+    // The cut of the last write, the word that seals block 0, finds block 1 sealed: the mount takes it, and it holds a
+    // generation of the new volume, whole.
+    println("cut at each of the last eight operations of an image with an older generation: ${kept} old, ${formatted} formatted, ${whole} new")
+    test.assert_eq(whole, 2)
+
+@test
+fn test_the_ram_blocks_keep_the_rules_of_nor_flash_and_say_when_the_power_is_off() [io, mutate]
+    fresh()
+    let dev = smpflash.RamBlocks { id: 0 }
+    var page: nvfs.Buf = Vec.new()
+    var out: nvfs.Buf = Vec.new()
+    for i in 0..16
+        let _ = page.push((0xF0 + i) as u8)
+    test.case("geometry")
+    test.assert_eq(dev.read_size() + dev.prog_size(), 32)
+    test.assert_eq(dev.block_size(), UNIT)
+    test.assert_eq(dev.block_count(), BLOCKS)
+    test.assert(dev.sync())
+
+    test.case("a program only clears bits")
+    test.assert(dev.prog(3, 32, var page))
+    test.assert(dev.prog(3, 32, var page))
+    test.assert(dev.read(3, 32, 16, var out))
+    test.assert_eq(out[0] as Int, 0xF0)
+    test.assert_eq(smpflash.peek(3 * UNIT + 33), 0xF1)
+    var other: nvfs.Buf = Vec.new()
+    for _i in 0..16
+        let _ = other.push(0x0F as u8)
+    test.assert(dev.prog(3, 32, var other))
+    test.assert(dev.read(3, 32, 16, var out))
+    test.assert_eq(out[2] as Int, 0xF2 & 0x0F)
+
+    test.case("a program or a read outside a block, off a page or too long is refused")
+    test.assert(not dev.prog(64, 0, var page))
+    test.assert(not dev.prog(0, 8, var page))
+    test.assert(not dev.prog(0, UNIT, var page))
+    test.assert(not dev.read(0, 0, 8, var out))
+    test.assert(not dev.read(0 - 1, 0, 16, var out))
+    test.assert_eq(out.len(), 0)
+    test.assert(not dev.erase(64))
+    test.assert(not dev.erase(0 - 1))
+
+    test.case("an erase sets the block to 0xFF")
+    test.assert(dev.erase(3))
+    test.assert_eq(smpflash.peek(3 * UNIT + 33), 0xFF)
+
+    test.case("the power cut at the next operation: the program lands the bytes of the tear and every later operation fails")
+    smpflash.schedule_cut(1, 5)
+    test.assert(not dev.prog(4, 0, var page))
+    test.assert(smpflash.is_off())
+    test.assert_eq(smpflash.peek(4 * UNIT + 4), 0xF4)
+    test.assert_eq(smpflash.peek(4 * UNIT + 5), 0xFF)
+    test.assert(not dev.prog(4, 16, var page))
+    test.assert(not dev.erase(4))
+    smpflash.power_on()
+    test.assert(not smpflash.is_off())
+
+    test.case("a tear longer than the program lands all of it, and a negative tear lands none")
+    smpflash.schedule_cut(1, 100)
+    test.assert(not dev.prog(5, 0, var page))
+    test.assert_eq(smpflash.peek(5 * UNIT + 15), 0xFF)
+    smpflash.power_on()
+    smpflash.schedule_cut(1, 0 - 1)
+    test.assert(not dev.prog(5, 16, var page))
+    test.assert_eq(smpflash.peek(5 * UNIT + 16), 0xFF)
+    smpflash.power_on()
+
+    test.case("an erase that is cut lands half its block with a tear and none without")
+    smpflash.poke(6 * UNIT, 0)
+    smpflash.poke(6 * UNIT + 300, 0)
+    smpflash.schedule_cut(1, 0)
+    test.assert(not dev.erase(6))
+    test.assert_eq(smpflash.peek(6 * UNIT), 0xFF)
+    test.assert_eq(smpflash.peek(6 * UNIT + 300), 0)
+    smpflash.power_on()
+    smpflash.poke(7 * UNIT, 0)
+    smpflash.schedule_cut(1, 0 - 1)
+    test.assert(not dev.erase(7))
+    test.assert_eq(smpflash.peek(7 * UNIT), 0)
+    smpflash.power_on()
+
+    test.case("reads that fail")
+    smpflash.fail_reads_after(1)
+    test.assert(dev.read(0, 0, 16, var out))
+    test.assert(not dev.read(0, 0, 16, var out))
+    smpflash.fail_reads_after(0 - 1)
+    test.assert(dev.read(0, 0, 16, var out))
+
+@test
+fn test_the_image_group_without_a_data_region_is_the_group_of_the_firmware() [io, mutate]
+    fresh()
+    let n = smpreq.plain(var s.rx, OP_READ, GROUP_IMAGE, 6, next_seq(), 0)
+    let h = smphdr.hdr_read(var s.rx)
+    let t = smpimg.handle(smpboot.ram_store(ram), var s, h)
+    test.assert(t > 0)
+    test.assert_eq(smpcbor.find(var s.tx, SMP_HDR_BYTES, "images").arg, 1)
+
+@test
+fn test_a_session_with_a_data_region_answers_the_other_groups_and_refuses_what_is_malformed() [io, mutate]
+    fresh()
+    test.case("an echo of the OS group, a group the server does not have and a request that is cut short")
+    let e = smpreq.echo(var s.rx, next_seq(), 0, "ping")
+    let t = call(e)
+    test.assert_eq(smpreq.text_of(var s.tx, "r"), "ping")
+    let g = smpreq.plain(var s.rx, OP_READ, GROUP_SHELL, 0, next_seq(), 0)
+    let t2 = call(g)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
+    let f = smpreq.echo(var s.rx, next_seq(), 0, "ping")
+    let t3 = smpsess.handle_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, f - 1)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+    test.case("the answer is queued behind the ones that wait, and a request that is not an upload is refused meanwhile")
+    s.out.clear()
+    let a = smpreq.echo(var s.rx, next_seq(), 0, "one")
+    let q1 = smpsess.answer_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, a)
+    test.assert(q1 > 0)
+    let b = smpreq.echo(var s.rx, next_seq(), 0, "two")
+    let q2 = smpsess.answer_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, b)
+    test.assert(q2 > 0)
+    test.assert_eq(smpreq.rc_of(var s.tx), EBUSY)

@@ -6,12 +6,17 @@
 //   params                    the server's buffer size and count
 //   reset                     the server resets after it answers
 //   image list                the images the server holds
-//   image upload FILE         sends a NOVB image or a package to the second slot
+//   image upload FILE [--image N]
+//                             sends a NOVB image or a package to the second slot; with --image 1 the
+//                             file `novofs-tools mk --target` wrote, to the data region
 //   image test HASH           marks the image with the hash (hex) for the next start
 //   image confirm [HASH]      confirms the image that runs, or makes the staged one permanent
 //   image erase               erases the second slot
 //   fs upload FILE NAME       sends FILE as the file NAME
 //   fs download NAME FILE     writes the file NAME to FILE
+//   fs status NAME            the length of the file NAME
+//   fs hash NAME              the CRC-32 of the file NAME
+//   fs close                  closes the files of a transfer that stalled
 //   pack IMAGE -o PACKAGE     wraps a NOVB image in the package of smppack.nv
 //   unpack PACKAGE -o IMAGE   takes the NOVB image out of a package
 //
@@ -30,6 +35,7 @@ fn usage() [io]
     eprintln("usage: mcumgr-nv (--tcp HOST:PORT | --dev PATH) [--timeout MS] [--tries N] COMMAND")
     eprintln("  echo TEXT | params | reset | image list | image upload FILE | image test HASH")
     eprintln("  image confirm [HASH] | image erase | fs upload FILE NAME | fs download NAME FILE")
+    eprintln("  fs status NAME | fs hash NAME | fs close | image upload FILE --image 1")
     eprintln("usage: mcumgr-nv pack IMAGE -o PACKAGE | unpack PACKAGE -o IMAGE")
 
 // The value after flag `name`, or `fallback`.
@@ -48,7 +54,7 @@ pub fn words(args: [Str]) -> [Str]
     for a in args
         if skip
             skip = false
-        else if a == "--tcp" or a == "--dev" or a == "--timeout" or a == "--tries" or a == "-o"
+        else if a == "--tcp" or a == "--dev" or a == "--timeout" or a == "--tries" or a == "-o" or a == "--image"
             skip = true
         else
             list.push(out, a)
@@ -115,13 +121,13 @@ fn files(args: [Str], w: [Str]) -> Int [io, fs]
 
 // The upload of the file `path`.
 @tier(app)
-fn upload<W: Wire[e]>(wire: W, path: Str, ms: Int, tries: Int) -> Int [io, fs, e, mutate]
+fn upload<W: Wire[e]>(wire: W, path: Str, image: Int, ms: Int, tries: Int) -> Int [io, fs, e, mutate]
     match fs.read_bytes(path)
         None    =>
             eprintln("mcumgr-nv: cannot read ${path}")
             1
         Some(b) =>
-            smpclient.image_upload(wire, b, 0, ms, tries)
+            smpclient.image_upload_to(wire, image, b, 0, ms, tries)
 
 // The upload of the file `path` as the file `name`.
 @tier(app)
@@ -137,13 +143,13 @@ fn put_file<W: Wire[e]>(wire: W, path: Str, name: Str, ms: Int,
 // The image commands: list, upload, test, confirm, erase.  Answers -2 for
 // words that are none of them.
 @tier(app)
-fn image<W: Wire[e]>(wire: W, w: [Str], ms: Int, tries: Int) -> Int [io, fs, e, mutate]
+fn image<W: Wire[e]>(wire: W, w: [Str], index: Int, ms: Int, tries: Int) -> Int [io, fs, e, mutate]
     if w[1] == "list"
         return smpclient.image_list(wire, ms, tries)
     if w[1] == "erase"
         return smpclient.image_erase(wire, ms, tries)
     if w[1] == "upload" and w.len() >= 3
-        return upload(wire, w[2], ms, tries)
+        return upload(wire, w[2], index, ms, tries)
     if w[1] == "test" and w.len() >= 3
         return smpclient.image_state(wire, from_hex(w[2]), false, ms, tries)
     if w[1] == "confirm"
@@ -157,6 +163,12 @@ fn image<W: Wire[e]>(wire: W, w: [Str], ms: Int, tries: Int) -> Int [io, fs, e, 
 // -1 when no answer came and -2 when the words are no command.
 @tier(app)
 pub fn command<W: Wire[e]>(wire: W, w: [Str], ms: Int, tries: Int) -> Int [io, fs, e, mutate]
+    command_for(wire, w, 0, ms, tries)
+
+// `command` with the image an upload goes to: 0 is the firmware, 1 the data region.
+@tier(app)
+pub fn command_for<W: Wire[e]>(wire: W, w: [Str], index: Int, ms: Int,
+                               tries: Int) -> Int [io, fs, e, mutate]
     if w.len() >= 2 and w[0] == "echo"
         return smpclient.echo(wire, w[1], ms, tries)
     if w.len() == 1 and w[0] == "params"
@@ -164,11 +176,17 @@ pub fn command<W: Wire[e]>(wire: W, w: [Str], ms: Int, tries: Int) -> Int [io, f
     if w.len() == 1 and w[0] == "reset"
         return smpclient.reset(wire, ms, tries)
     if w.len() >= 2 and w[0] == "image"
-        return image(wire, w, ms, tries)
+        return image(wire, w, index, ms, tries)
     if w.len() >= 4 and w[0] == "fs" and w[1] == "upload"
         return put_file(wire, w[2], w[3], ms, tries)
     if w.len() >= 4 and w[0] == "fs" and w[1] == "download"
         return smpclient.fs_download(wire, w[2], w[3], ms, tries)
+    if w.len() >= 3 and w[0] == "fs" and w[1] == "status"
+        return smpclient.fs_status(wire, w[2], ms, tries)
+    if w.len() >= 3 and w[0] == "fs" and w[1] == "hash"
+        return smpclient.fs_hash(wire, w[2], ms, tries)
+    if w.len() == 2 and w[0] == "fs" and w[1] == "close"
+        return smpclient.fs_close(wire, ms, tries)
     0 - 2
 
 // The exit status for the code `rc` of a command.
@@ -196,6 +214,7 @@ pub fn run(args: [Str]) -> Int [io, fs, net, mutate]
         return files(args, w)
     let ms = str.to_int(flag(args, "--timeout", "10000")) ?? 10000
     let tries = str.to_int(flag(args, "--tries", "3")) ?? 3
+    let index = str.to_int(flag(args, "--image", "0")) ?? 0
     let tcp = flag(args, "--tcp", "")
     let dev = flag(args, "--dev", "")
     if tcp != ""
@@ -208,13 +227,13 @@ pub fn run(args: [Str]) -> Int [io, fs, net, mutate]
                 eprintln("mcumgr-nv: cannot connect to ${tcp}")
                 return 3
             Some(wire) =>
-                return status(command(wire, w, ms, tries))
+                return status(command_for(wire, w, index, ms, tries))
     if dev != ""
         match smpclient.open_dev(dev)
             None       =>
                 eprintln("mcumgr-nv: cannot open ${dev}")
                 return 3
             Some(wire) =>
-                return status(command(wire, w, ms, tries))
+                return status(command_for(wire, w, index, ms, tries))
     usage()
     2

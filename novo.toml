@@ -1,7 +1,7 @@
 [package]
 name        = "mcumgr-nv"
-version     = "0.1.2"
-description = "The server half of SMP, the Simple Management Protocol of MCUmgr, for a device with no heap allocator: the 8-byte header, flat CBOR maps read and written over cbor-nv's head codec, the image, OS and file groups as traits a device implements, the console framing of the serial transport, an image store over the novoboot slot writer, and a host client that speaks the same frames to a pty or a TCP socket."
+version     = "0.1.3"
+description = "The server half of SMP, the Simple Management Protocol of MCUmgr, for a device with no heap allocator: the 8-byte header, flat CBOR maps read and written over cbor-nv's head codec, the image, OS and file groups as traits a device implements, the console framing of the serial transport, an image store over the novoboot slot writer, the file group over a mounted novofs volume and the data region as image 1, and a host client that speaks the same frames to a pty or a TCP socket."
 license     = "Apache-2.0"
 stability   = "experimental"
 
@@ -60,6 +60,11 @@ cbor-nv = "^0.1.0"
 # `accept_header` of a header of more than one page.
 novoboot = "^0.2.1"
 
+# The file group over a mounted volume (smpnvfs.nv) is written against novofs's `FileSystem` trait and `Flash` device,
+# and the data region's superblock check (smpdata.nv) reads CRC-32C with crc-nv's functions that need no heap.
+novofs = "^0.3.2"
+crc-nv = "^0.1.6"
+
 # Package configuration (docs/config.md).  The three keys size the buffers of a
 # session; smpbudget.nv adds them up and holds the sum to the total that
 # `novo config explain` prints.
@@ -93,4 +98,4 @@ max        = 65536
 min_build  = 1024
 unit       = "bytes"
 bytes      = 1
-doc        = "largest file the RAM file store accepts, in octets"
+doc        = "largest file the RAM file store accepts, and the RAM that gathers an uploaded file before a novofs volume writes it, in octets"
