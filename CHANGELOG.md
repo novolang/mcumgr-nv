@@ -21,6 +21,15 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
   a request had marked pending and confirmed was swapped back in at the next plain reset after the
   update that replaced it was confirmed.  `tests/image_tests.nv` has the cases (three tests: the marks of a swap, the marks of a failed trial, and which request marks an image confirmed).
 
+- The image list leaves out a slot 1 that holds the first part of an image.  `smpboot.info_of` took a slot for an image when its header passed the
+  checks, and the header is the first page an upload writes, so an upload that stopped half way (a phone that went out of range) listed an image with
+  the hash of the whole file.  nRF Connect Device Manager reads the list before an upload, took the upload as done and sent `confirm`, which the
+  device answered with ECORRUPT; the app printed "No free slot (9)" and never uploaded again.  The list now asks `bootslot.whole` of novoboot
+  (the image is marked, or the last page of the image holds a byte other than 0xFF), so a client finds no image and uploads, and the answer to the first
+  request is the offset the transfer goes on from; `test` and `confirm` that name the hash answer ENOENT and `erase` works.  A power cut inside
+  the last page leaves a page written in part that counts as written; the hash check of `test` and `confirm` refuses it.  `tests/image_tests.nv`
+  has 3 tests more, and the power-cut loop lists slot 1 only for a whole image.
+
 ## 0.1.1 — 2026-11-14
 
 - `smpfrag`: the receiver of a packet carried in pieces with no end mark, as the

@@ -10,9 +10,12 @@
 //   slot 0 is slot A: `active`, `bootable`; `confirmed` when its confirmed
 //          word is set or when it was never on trial (an image written by a
 //          probe); never `pending`
-//   slot 1 is slot B: listed when its header holds and its trial has not
-//          failed; `pending` when marked and not yet tried; `permanent`
-//          when marked pending and confirmed together
+//   slot 1 is slot B: listed when its header holds, its image is whole
+//          (`bootslot.whole`: the last page of the image is written) and its
+//          trial has not failed, so that an upload that stopped half way is
+//          no image to a client, which sends the rest; `pending` when marked
+//          and not yet tried; `permanent` when marked pending and confirmed
+//          together
 //   test           programs slot B's pending word
 //   confirm        programs slot A's confirmed word, or with a staged image
 //                  programs slot B's pending and confirmed words, so that the
@@ -60,6 +63,10 @@ fn info_of<D: SlotDev[e] + ByteSource[f]>(dev: D, slot: Int) -> ImgInfo [mutate,
     if slot == SLOT_A
         return ImgInfo { valid: true, version: i.version, hash: i.hash, pending: false,
                          confirmed: i.confirmed or not i.tried, permanent: false, active: true }
+    // A staged image is listed once it is whole, as Zephyr lists the second slot only when the header and the end of the image
+    // can be read: a client that finds an image whose hash is the file's takes the upload as done and never sends the rest.
+    if not bootslot.whole(dev, var pol)
+        return smpimg.no_image()
     let failed = i.pending and i.tried and not i.confirmed
     let marked = i.pending and not i.tried
     ImgInfo { valid: not failed, version: i.version, hash: i.hash, pending: marked,

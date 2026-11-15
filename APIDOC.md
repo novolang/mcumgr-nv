@@ -37,9 +37,12 @@ reads them as MCUboot's flags and writes them for `test` and `confirm`:
   slot 0 is slot A: `active`, `bootable`; `confirmed` when its confirmed
          word is set or when it was never on trial (an image written by a
          probe); never `pending`
-  slot 1 is slot B: listed when its header holds and its trial has not
-         failed; `pending` when marked and not yet tried; `permanent`
-         when marked pending and confirmed together
+  slot 1 is slot B: listed when its header holds, its image is whole
+         (`bootslot.whole`: the last page of the image is written) and its
+         trial has not failed, so that an upload that stopped half way is
+         no image to a client, which sends the rest; `pending` when marked
+         and not yet tried; `permanent` when marked pending and confirmed
+         together
   test           programs slot B's pending word
   confirm        programs slot A's confirmed word, or with a staged image
                  programs slot B's pending and confirmed words, so that the

@@ -280,6 +280,113 @@ fn test_a_first_request_resumes_the_staged_image() [io, mutate]
     let t3 = call(m3)
     test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 150)
 
+// Sends `img` from the first byte, `chunk` bytes at a time, until `off` bytes have been taken, then
+// loses the session as a reset or a lost link does.
+fn upload_part_and_lose_session(img: Bytes, chunk: Int, stop: Int) [mutate]
+    var off = 0
+    for _r in 0..200
+        if off < stop
+            let m = smpreq.image_upload(var s.rx, next_seq(), 0, img, off, chunk, bytes.zeros(32), false)
+            let t = call(m)
+            off = smpreq.uint_of(var s.tx, "off", off)
+    s = smpstate.session()
+
+// The number of entries in the image list the device answers now.
+fn listed() -> Int [mutate]
+    let t = list_images()
+    smpcbor.find(var s.tx, SMP_HDR_BYTES, "images").arg
+
+@test
+fn test_a_partly_written_image_is_not_listed_and_the_upload_continues() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img = image(0x01020003, 4501, 1)
+    put_slot(0, old)
+    upload_part_and_lose_session(img, 150, 2800)
+
+    test.case("slot 1 holds the header and part of the image, and the list has the running image only")
+    test.assert_eq(listed(), 1)
+    test.assert_eq(slot_of(entry(0)), 0)
+
+    test.case("a test or a confirm that names the hash of the file finds no image")
+    test.assert_eq(state_write(hash_of(img), false), ENOENT)
+    test.assert_eq(state_write(hash_of(img), true), ENOENT)
+    test.assert_eq(listed(), 1)
+
+    test.case("the same file sent again continues where the pages end, and is listed when whole")
+    let m = smpreq.image_upload(var s.rx, next_seq(), 0, img, 0, 150, bytes.zeros(32), false)
+    let t = call(m)
+    let at = smpreq.uint_of(var s.tx, "off", 0 - 1)
+    test.assert(at > 0)
+    test.assert(at <= 2800)
+    var off = at
+    for _r in 0..80
+        if off < bytes.len(img)
+            var n = bytes.len(img) - off
+            if n > 150
+                n = 150
+            let m2 = smpreq.image_upload(var s.rx, next_seq(), 0, img, off, n, bytes.zeros(32), false)
+            let t2 = call(m2)
+            test.assert_eq(smpreq.rc_of(var s.tx), 0)
+            off = smpreq.uint_of(var s.tx, "off", off)
+    test.assert(holds(1, img))
+    test.assert_eq(listed(), 2)
+    test.assert_eq(slot_of(entry(1)), 1)
+    test.assert_eq(state_write(hash_of(img), false), 0)
+
+@test
+fn test_a_partly_written_image_is_erased_and_a_different_file_starts_over() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img = image(0x01020003, 4501, 1)
+    put_slot(0, old)
+    upload_part_and_lose_session(img, 150, 2800)
+    test.assert_eq(listed(), 1)
+
+    test.case("erase answers success, and a first request of the file then starts at the beginning")
+    let e = smpreq.image_erase(var s.rx, next_seq(), 0)
+    let t = call(e)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let m = smpreq.image_upload(var s.rx, next_seq(), 0, img, 0, 150, bytes.zeros(32), false)
+    let t2 = call(m)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 150)
+
+    test.case("a different file starts over, whatever the staged part is")
+    upload_part_and_lose_session(img, 150, 2800)
+    let other = image(0x01020004, 4501, 2)
+    let m2 = smpreq.image_upload(var s.rx, next_seq(), 0, other, 0, 150, bytes.zeros(32), false)
+    let t3 = call(m2)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 150)
+    test.assert_eq(listed(), 1)
+
+@test
+fn test_the_last_page_decides_when_an_image_is_whole() [io, mutate]
+    fresh()
+    let old = image(0x01000000, 2000, 9)
+    let img = image(0x01020003, 4501, 1)
+    put_slot(0, old)
+    put_slot(1, img)
+    test.assert_eq(listed(), 2)
+
+    test.case("an image whose last page is erased is not whole")
+    let last = HB + ((bytes.len(img) - HB + 511) / 512 - 1) * 512
+    for i in last..bytes.len(img)
+        bootram.poke(1, i, 0xFF)
+    test.assert_eq(listed(), 1)
+    test.assert_eq(state_write(hash_of(img), false), ENOENT)
+
+    test.case("a last page written in part counts as written, and the hash refuses it")
+    bootram.poke(1, last, bytes.byte_at(img, last) ?? 0)
+    test.assert_eq(listed(), 2)
+    test.assert_eq(state_write(hash_of(img), false), ECORRUPT)
+
+    test.case("an image that is marked is whole whatever its pages hold")
+    put_slot(1, img)
+    test.assert_eq(state_write(hash_of(img), false), 0)
+    for i in last..bytes.len(img)
+        bootram.poke(1, i, 0xFF)
+    test.assert_eq(listed(), 2)
+
 @test
 fn test_a_bad_header_is_refused_before_anything_is_erased() [io, mutate]
     fresh()
@@ -407,6 +514,9 @@ fn test_every_power_cut_during_an_upload_leaves_an_upload_that_can_continue() [i
             bootram.restore()
             // A new session after the cut, as after a reset.
             s = smpstate.session()
+            // Slot 1 is listed only when the image in it is whole.
+            if listed() == 2 and tear == 0
+                test.assert(holds(1, img))
             test.assert_eq(upload(img, 200, 100), 0)
             test.assert(last_match)
             test.assert(holds(1, img))

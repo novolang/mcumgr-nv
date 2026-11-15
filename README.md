@@ -153,11 +153,15 @@ packet into `sess.rx` and calls `smpsess.handle`, which leaves the response in
 4. **The task statistics, memory pool statistics, date and time, console echo
    control, OS information, core, hash and supported-type commands are
    answered 8 (not supported).**
-5. **`image list` lists the images whose header holds.**  Slot 0 is the first
+5. **`image list` lists the images whose header holds and whose bytes are
+   all there.**  Slot 0 is the first
    slot: `active`, `bootable`, and `confirmed` when its confirmed word is set
    or it was never on trial.  Slot 1 is the second: `pending` when it is
    marked and not yet tried, `permanent` when it is marked pending and
-   confirmed together.  An image whose trial failed is not listed.  The
+   confirmed together.  An image whose trial failed is not listed, and
+   neither is an image of which an upload has written the first part: a client
+   that reads the list before it uploads finds no image, sends the file, and
+   the answer to its first request is the offset the upload goes on from.  The
    `version` is "major.minor.patch" and the `hash` is the SHA-256 in the
    image's header.
 6. **`image upload` checks the header before it erases anything.**  The
@@ -337,7 +341,7 @@ novo test tests/cbor_tests.nv      #  7: the header and the flat maps
 novo test tests/serial_tests.nv    #  3: the CRC-16 and the framing
 novo test tests/session_tests.nv   #  9: requests through the framing, the OS group, errors
 novo test tests/fs_tests.nv        #  8: the file group
-novo test tests/image_tests.nv     # 15: the image group, resume, a power cut at every flash operation, the marks of a swap
+novo test tests/image_tests.nv     # 18: the image group, resume, a power cut at every flash operation, the marks of a swap
 novo test tests/queue_tests.nv     #  8: requests in flight, answered in order through the queue of responses
 novo test tests/store_tests.nv     #  5: the image store called out of order and with a failing flash
 novo test tests/edge_tests.nv      # 10: lines and requests a server must survive
