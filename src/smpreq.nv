@@ -3,8 +3,8 @@
 // A request is the header and a map in an `SmpBuf`.  Each builder clears the
 // buffer, writes one request of the groups this package serves and answers
 // the packet's length.  The readers take a response in a buffer and answer
-// the numbers and strings the commands of the groups return.  The host
-// client builds on these, and so do the tests of the server.
+// the numbers and strings the commands of the groups return.  The client of
+// the package smp-client-nv builds on these, and so do the tests of the server.
 //
 // A byte string argument is a `Bytes`.
 

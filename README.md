@@ -8,8 +8,8 @@ package is the server half of SMP for a device that has no heap allocator,
 over the console framing of a serial line, with the image group written on
 the slot writer of [novoboot](https://novo-lang.org/packages/novoboot) and the
 file group over a mounted [novofs](https://novo-lang.org/packages/novofs)
-volume.  It also holds a client for a host, so that a bench can talk to a device
-without another tool.
+volume.  The client that talks to such a device from a host is the package
+[smp-client-nv](https://novo-lang.org/packages/smp-client-nv), which depends on this one.
 
 ## What it is
 
@@ -93,7 +93,11 @@ fn main() [hw, mutate]
 ```
 
 `examples/nrf52832_device.nv` and `examples/stm32f407_device.nv` are this
-program for the two boards.  The same session on a host, over slots in RAM
+program for the two boards.  `examples/nrf52840_device.nv` is the program for
+the nRF52840-DK over the board's serial port (built with `--hci-uart=physical`,
+the virtual COM port of the debug probe), with the file group over a novofs
+volume in the data region and the region as image 1; `novo update --serial`
+reaches it.  The same session on a host, over slots in RAM
 and a TCP port, is `examples/host_server.nv`.
 
 A request and its response, as the bytes of the packet before the framing:
@@ -128,18 +132,17 @@ length, the group, the sequence number and the command.  The body is the map
 | `smpflash` | A data region in RAM with power-cut injection: a novofs `Flash` device and the `DataStore` over it, for the suites and the host server. |
 | `smpbudget` | The RAM the configuration keys add up to. |
 | `smpsim` | The bootloader's start-up on slots in RAM, for a host server. |
-| `smpreq` | Requests to a server and readings of its responses. |
-| `smpclient` | The client: the commands over a `Wire`, a TCP socket or a file descriptor. |
-| `smppack` | The package around a NOVB image, and the image taken out again. |
-| `smpcli` | The commands of the `mcumgr-nv` program. |
+| `smpreq` | Requests to a server and readings of its responses. The suites of this package send their requests with it, and the client of smp-client-nv builds on it. |
+| `smppack` | The package around a NOVB image, and the image taken out again. The suites build the packages the server accepts with it, and the client writes them with it. |
 
 ## How to choose an entry point
 
 A serial device calls `smpsess.feed` with each byte it reads.  A transport
 that already delivers whole packets, such as a Bluetooth service, writes the
 packet into `sess.rx` and calls `smpsess.handle`, which leaves the response in
-`sess.tx`.  A host talks to a device with the `mcumgr-nv` command, or with
-`smpclient` from a program.
+`sess.tx`.  A host talks to a device with the commands of smp-client-nv
+(`smp-client-nv`, and `novo update` of the toolchain), or with `mcumgr`,
+nRF Connect Device Manager or `smpmgr`.
 
 ## The rules a user needs
 
@@ -186,7 +189,8 @@ packet into `sess.rx` and calls `smpsess.handle`, which leaves the response in
 9. **The file may be the image or a package around it.**  A package is a
    32-byte MCUboot header, the image and a trailer that holds the image's
    SHA-256 (`smppack`).  The server stages the image and ignores the trailer.
-   The `mcumgr-nv pack` command writes a package.
+   The `smp-client-nv pack` command and `novo image pack` of the toolchain
+   write a package; both write the same bytes.
 10. **`image test <hash>` programs the pending word of the second slot.**  The
     next reset swaps the slots and starts the update on trial.  A second test
     of the same image writes nothing, and a test of an image whose trial
@@ -257,8 +261,7 @@ the responses, then sends a data image of two blocks as image 1 and compares the
 blocks it programmed.  The device programs in `examples/` build for the nRF52832-DK
 and the STM32F407G-DISC1 with the serve loop checked for allocation.
 
-`smpreq`, `smpclient`, `smpcli`, `smppack` and `smpsim` use byte buffers,
-strings, sockets and files and are for a host.  The package declares the `host`
+`smpreq`, `smppack` and `smpsim` use byte buffers and strings and are for a host.  The package declares the `host`
 layer for that reason, so the registry publishes the embedded tier for the
 modules above and not for the package as a whole.  A device program names the
 modules it uses.
@@ -333,14 +336,16 @@ the nRF54LM20 DK, the firmware update demo of orbit/noble-examples, measures
   `cborhead` is the part a device can use.
 - [dfu-nv](https://novo-lang.org/packages/dfu-nv) updates a device over Nordic's
   serial protocol and USB DFU 1.1, on the same slot writer.
+- [smp-client-nv](https://novo-lang.org/packages/smp-client-nv) is the client of
+  this server for a host: the `smp-client-nv` command and the `novo-update` command that
+  `novo update` runs.  The two packages used to be one; the client moved out in 0.2.0.
 
 ## Development
 
 The package depends on novoboot 0.2.1 or a later 0.2 release, from the registry.
-Build the host server and the command, and run the suites and the coverage:
+Build the host server, and run the suites and the coverage:
 
 ```bash
-novo pkg build
 novo build examples/host_server.nv -o host_server
 bash tests/coverage.sh
 ```
@@ -411,8 +416,7 @@ novo test tests/data_tests.nv      # 15: the data region as image 1, the vectors
 novo test tests/image_tests.nv     # 18: the image group, resume, a power cut at every flash operation, the marks of a swap
 novo test tests/queue_tests.nv     #  8: requests in flight, answered in order through the queue of responses
 novo test tests/store_tests.nv     #  5: the image store called out of order and with a failing flash
-novo test tests/edge_tests.nv      # 10: lines and requests a server must survive
-novo test tests/client_tests.nv    # 14: the client, a socket, a pipe and a device
+novo test tests/edge_tests.nv      # 11: lines and requests a server must survive
 ```
 
 `tests/coverage.sh` merges the suites and reports the line coverage of `src/`.

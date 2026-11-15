@@ -390,3 +390,11 @@ fn test_an_image_written_pending_straight_into_slot_a_starts_on_trial() [io, mut
     test.assert_eq(smpsim.restart(ram), 1)
     test.assert_eq(bootram.peek(0, 0xF4), 0x54)
     test.assert_eq(smpsim.restart(ram), 0)
+
+@test
+fn test_a_bare_image_unwraps_to_itself_and_a_package_to_its_image() [io, mutate]
+    let img = image(0x01020003, 300, 8)
+    test.assert(not smppack.is_package(img))
+    test.assert_eq(bytes.len(smppack.unwrap(img)), bytes.len(img))
+    test.assert(smppack.is_package(smppack.wrap(img)))
+    test.assert_eq(bytes.len(smppack.unwrap(smppack.wrap(img))), bytes.len(img))

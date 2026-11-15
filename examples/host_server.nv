@@ -4,6 +4,8 @@
 //   host_server --slot-a running.img [--port 4000] [--state slots.bin] [--verbose]
 //   socat -d -d pty,raw,echo=0,link=/tmp/smp-pty TCP:127.0.0.1:4000
 //   mcumgr --conntype serial --connstring dev=/tmp/smp-pty,baud=115200,mtu=512 image list
+//   smp-client-nv --serial /tmp/smp-pty image list          (or: smp-client-nv --tcp 127.0.0.1:4000 image list, with no pty)
+//   novo update --serial=/tmp/smp-pty list
 //
 // The server is the device half of this package run on a host: the console
 // framing of smpserial.nv on a TCP stream, the three groups, the image

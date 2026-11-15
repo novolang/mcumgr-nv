@@ -1,15 +1,15 @@
 [package]
 name        = "mcumgr-nv"
-version     = "0.1.3"
-description = "The server half of SMP, the Simple Management Protocol of MCUmgr, for a device with no heap allocator: the 8-byte header, flat CBOR maps read and written over cbor-nv's head codec, the image, OS and file groups as traits a device implements, the console framing of the serial transport, an image store over the novoboot slot writer, the file group over a mounted novofs volume and the data region as image 1, and a host client that speaks the same frames to a pty or a TCP socket."
+version     = "0.2.0"
+description = "The server half of SMP, the Simple Management Protocol of MCUmgr, for a device with no heap allocator: the 8-byte header, flat CBOR maps read and written over cbor-nv's head codec, the image, OS and file groups as traits a device implements, the console framing of the serial transport, an image store over the novoboot slot writer, the file group over a mounted novofs volume and the data region as image 1, and a server for a host that speaks the same frames to a pty or a TCP socket.  The client is the package smp-client-nv."
 license     = "Apache-2.0"
 stability   = "experimental"
 
 # `host`, because a device keeps its session in a module-level variable and
 # a store writes flash, which are the `[mutate]` and `[hw]` effects.  The
 # modules a device links are the ones tests/embedded_probe.nv and the
-# programs in examples/ build for a microcontroller; smpclient and the
-# command in src/main.nv read files and open sockets and are the host half.
+# programs in examples/ build for a microcontroller; smpsim and smpflash
+# are the RAM slots and the RAM data region of the host server.
 layer       = "host"
 
 category    = "embedded"
@@ -18,11 +18,10 @@ repository  = "https://github.com/novolang/mcumgr-nv"
 maintainers = ["novo-lang"]
 novo        = ">= 0.25.0"
 
-# The command: `mcumgr-nv echo`, `image list`, `image upload`, `reset`, `fs upload` and the other
-# requests of the client, over a serial device or a TCP socket.
-main        = "src/main.nv"
+# A library: the package has no command.  The client that speaks to this server, with the commands `smp-client-nv` and `novo update`, is the package
+# smp-client-nv, which depends on this one.
 
-# The programs of examples/: the server a host runs for the reference client,
+# The programs of examples/: the server a host runs for a client,
 # and the device programs of the two boards that have a [flash] table and a
 # debug probe on the bench.  Each builds for its own target; the device ones
 # with --role=application.
@@ -37,6 +36,11 @@ path = "examples/nrf52832_device.nv"
 [[bin]]
 name = "stm32f407_device"
 path = "examples/stm32f407_device.nv"
+
+# The nRF52840-DK over its serial port (build with --hci-uart=physical): the image store, the file group over a novofs volume and the data region.
+[[bin]]
+name = "nrf52840_device"
+path = "examples/nrf52840_device.nv"
 
 # The program that calls the image store and nothing of the protocol, which the
 # size report of a device program is compared with.

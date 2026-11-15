@@ -28,8 +28,6 @@ use smpimg
 use smpnvfs
 use smpflash
 use smpreq
-use smpclient
-use smpcli
 use smpserial
 use std.fs
 use std.process
@@ -612,83 +610,6 @@ fn test_a_cut_upload_is_formatted_by_the_next_mount_with_format_on_empty() [io, 
     test.assert_eq(after_cut(img, n, 0 - 1, 0), 1)
     test.assert_eq(after_cut(img, n, 4, 0), 2)
 
-// ── The client, over the serial framing, against the same server ────────────────────────────────
-
-var inbox: [Int] = []
-var at           = 0
-
-@value
-struct SrvPort
-    id: Int
-
-impl SmpPort[mutate] for SrvPort
-    fn take_byte(self) -> Int [mutate]
-        0 - 1
-
-    fn put_byte(self, b: Int) [mutate]
-        list.push(inbox, b)
-
-// A wire to the session of the data region and the volume: what the client sends is fed to the session a byte at a
-// time, as the serial loop of a device does.
-@value
-struct DataLoop
-    id: Int
-
-impl Wire[mutate] for DataLoop
-    fn send(self, data: Bytes) -> Bool [mutate]
-        for i in 0..bytes.len(data)
-            let done = smpsess.feed_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol },
-                                         RamData { id: 0 }, SrvPort { id: 0 }, var s, bytes.byte_at(data, i) ?? 0)
-        true
-
-    fn recv(self, ms: Int) -> Int [mutate]
-        if at < inbox.len()
-            let v = inbox[at]
-            at = at + 1
-            return v
-        0 - 1
-
-fn tmp(name: Str) -> Str
-    "/tmp/mcumgr_nv_data_${process.pid()}_${name}"
-
-@test
-fn test_the_client_sends_a_data_image_and_asks_about_files() [io, fs, net, mutate]
-    let img = make_image(2, 4, 0)
-    fresh()
-    inbox = []
-    at = 0
-    let w = DataLoop { id: 0 }
-    test.assert_eq(smpclient.image_upload_to(w, 1, img, 0, 100, 1), 0)
-    test.assert(holds(img))
-    test.assert_eq(listing(), "big=2000 f0=40 f1=40")
-
-    test.case("the status, the checksum and the close of the file group")
-    fresh()
-    let src_file = tmp("src")
-    test.assert(smpcli.write_file(src_file, img))
-    test.assert_eq(smpcli.command_for(w, ["image", "upload", src_file], 1, 100, 1), 0)
-    // The program mounts its volume again, as a device program does in its `remount`.
-    vol = nvfs.mount(smpflash.RamBlocks { id: 0 })
-    test.assert_eq(smpcli.command(w, ["fs", "status", "/big"], 100, 1), 0)
-    test.assert_eq(smpcli.command(w, ["fs", "status", "/absent"], 100, 1), ENOENT)
-    test.assert_eq(smpcli.command(w, ["fs", "hash", "/big"], 100, 1), 0)
-    test.assert_eq(smpcli.command(w, ["fs", "hash", "/absent"], 100, 1), ENOENT)
-    test.assert_eq(smpcli.command(w, ["fs", "close"], 100, 1), 0)
-    test.assert_eq(smpclient.fs_status(w, "/big", 100, 1), 0)
-    test.assert_eq(smpclient.fs_hash(w, "/big", 100, 1), 0)
-    test.assert_eq(smpclient.fs_close(w, 100, 1), 0)
-
-    test.case("an upload of a file and the image flag of the program")
-    let small = tmp("small")
-    test.assert(smpcli.write_file(small, data(300, 1)))
-    test.assert_eq(smpcli.command(w, ["fs", "upload", small, "/etc/new"], 100, 1), 0)
-    test.assert_eq(smpcli.command(w, ["image", "upload", "/no/such/file"], 100, 1), 1)
-    test.assert_eq(smpcli.command_for(w, ["image", "upload", small], 1, 100, 1), EINVAL)
-    let args = ["--image", "1", "image", "upload", "x"]
-    test.assert_eq(smpcli.words(args).len(), 3)
-    let _ = fs.delete(src_file)
-    let _ = fs.delete(small)
-
 @test
 fn test_an_image_whose_second_block_holds_an_older_generation_is_written_with_that_block_before_the_seal() [io, mutate]
     let img = make_image(2, 5, 41)
@@ -852,3 +773,62 @@ fn test_a_session_with_a_data_region_answers_the_other_groups_and_refuses_what_i
     let q2 = smpsess.answer_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, b)
     test.assert(q2 > 0)
     test.assert_eq(smpreq.rc_of(var s.tx), EBUSY)
+
+// ── The file group and the framed feed of a device that has a data region ─────────────────────────
+
+var sent: [Int] = []
+var heard: [Int] = []
+
+@value
+struct WirePort
+    id: Int
+
+impl SmpPort[mutate] for WirePort
+    fn take_byte(self) -> Int [mutate]
+        0 - 1
+
+    fn put_byte(self, b: Int) [mutate]
+        list.push(heard, b)
+
+@value
+struct Framer
+    id: Int
+
+impl SmpPort[mutate] for Framer
+    fn take_byte(self) -> Int [mutate]
+        0 - 1
+
+    fn put_byte(self, b: Int) [mutate]
+        list.push(sent, b)
+
+@test
+fn test_a_request_for_the_file_group_and_a_framed_request_are_answered_by_a_session_with_a_data_region() [io, mutate]
+    fresh()
+    // A file close reaches the file group through `handle_with`.
+    let c = smpreq.fs_close(var s.rx, next_seq(), 0)
+    let t = call(c)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+
+    test.case("an echo, framed and fed a byte at a time to feed_with, is answered in the framing")
+    let n = smpreq.echo(var s.rx, next_seq(), 0, "framed")
+    sent = []
+    heard = []
+    smpserial.send(Framer { id: 0 }, var s.rx, n)
+    fresh()
+    var done = false
+    for i in 0..sent.len()
+        let finished = smpsess.feed_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 },
+                                         WirePort { id: 0 }, var s, sent[i])
+        if finished
+            done = true
+    test.assert(done)
+    var link = smpserial.rx_new()
+    var back: SmpBuf = Vec.new()
+    var got = 0
+    for i in 0..heard.len()
+        let m = smpserial.rx_byte(var link, var back, heard[i])
+        if m > 0
+            got = m
+    test.assert(got > 0)
+    test.assert_eq(smpreq.text_of(var back, "r"), "framed")
+    test.assert_eq(smpreq.text_of(var back, "absent"), "")

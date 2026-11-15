@@ -5,6 +5,22 @@ All notable changes to mcumgr-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.2.0 — 2026-11-15
+
+- The host client is the package smp-client-nv, which depends on this one.  `smpclient`, `smpcli`, the `mcumgr-nv` command (`src/main.nv`) and
+  the `main` key of the manifest are gone from this package: it is a library with the `host_server` example and the device programs, and has no
+  command.  `smpclient`'s `Wire` trait is smp-client-nv's `smptransport.Wire`, beside a `Transport` trait that carries a packet at a time.
+  The commands of the old program are the commands of `smp-client-nv` under the same names (`echo`, `params`, `reset`, `image ...`, `fs ...`,
+  `pack`, `unpack`), with `--serial` added to `--tcp` and `--dev`.
+- `smpreq` and `smppack` stay: the suites of this package build their requests with the first, and the packages the server accepts with the second.
+- The device programs are unchanged.  A device program links the modules it names, and none of them reached the client, so the sizes of
+  `examples/nrf52832_device.nv` and `examples/stm32f407_device.nv` are what 0.1.3 built to.
+- `examples/nrf52840_device.nv`: the nRF52840-DK over its serial port (`--hci-uart=physical`, the probe's virtual COM port, 115200 baud), with the
+  image store, the file group over a novofs volume and the data region as image 1.  Its serve loop is not `@no_alloc`: a data image mounts the
+  volume again, which allocates it in the arena.
+- `tests/data_tests.nv` has 15 tests (the one that drove the client with a data image is `tests/volume_tests.nv` of smp-client-nv, and one test more feeds the framing and the file group to a session with a data region), `tests/edge_tests.nv` has 11 and
+  `tests/client_tests.nv` is smp-client-nv's.
+
 ## 0.1.3 — 2026-11-15
 
 - The file group over a novofs volume.  `smpnvfs` is a `FileStore` for a mounted volume
