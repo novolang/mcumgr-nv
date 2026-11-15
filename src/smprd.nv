@@ -1,0 +1,166 @@
+// smprd: the RD certificate as a device file, `/rd` of the file group.
+//
+// A production device whose bootloader says `signing = "required"` takes an
+// unsigned image, or one signed by a development key, only while a
+// certificate for that device sits in the unit of the status region the
+// bootloader reserves for it (orbit/novoboot, rdcert.nv; docs/embedded/
+// bootloader.md, Signing).  The toolchain makes the certificate with the
+// production key (`novo image rd`) and writes it through the probe
+// (`novo flash --rd`); this module is the second route, over the file
+// group, so that a client in reach of the SMP server can open or close a
+// device.  The file group is the transport only: the certificate goes into
+// the unit, never into the volume, and the bootloader checks its signature
+// at the next start.  The server does not check it.
+//
+//   status  /rd  the length of the certificate, 128 bytes, ENOENT while the unit is erased
+//   file    /rd  reads the certificate back
+//   hash    /rd  the CRC-32 of its bytes
+//   upload  /rd  128 bytes, gathered in RAM and written when the last
+//                chunk has arrived: write-once, so a unit that holds a
+//                certificate answers EACCESSDENIED; 128 bytes that are all
+//                0xFF erase the unit, which revokes the certificate
+//
+// An upload that is no certificate (the magic NRDC and version 1 at its
+// first eight bytes) is refused with EINVAL, one of another length with
+// EINVAL or EMSGSIZE, and the unit is read back after it is written, a
+// difference answering EUNKNOWN.  A revocation takes no key: it only closes
+// what the production key opened.
+//
+// The unit is a `RdUnit`: `BoardRd` reads and programs the board's, and
+// `smpsim.nv`-style RAM units serve the suites.  The numbers come from the
+// board's [flash] table through `bsp.board.flash_rd_start()`, which exist
+// only in a build for a board with a certificate unit, so this module does
+// not call them; the program hands them to `board_rd`.
+
+use smphdr
+use smphdr.{ Span }
+use smpfs
+use bootimg
+use rdcert
+
+// The one entry.
+pub const ENTRY_RD = 1
+// The path of the entry.
+pub const RD_PATH = "/rd"
+
+// What the entry needs of the unit: a byte read, a word programmed, the
+// unit erased.
+pub trait RdUnit[e]
+    fn unit_byte(self, i: Int) -> Int [e]
+    // Programs the word at byte `off` of the unit (a multiple of 4); 0 when it took.
+    fn unit_word(self, off: Int, w: Int) -> Int [e]
+    // Erases the unit; 0 when it did.
+    fn unit_erase(self) -> Int [e]
+
+var gather: Vec[u8; 128] = Vec.new()
+var gather_total         = 0
+var gather_live          = false
+
+// Drops an upload that was cut: the pieces gathered so far are forgotten, and the next piece must start at offset 0.
+pub fn forget() [mutate]
+    gather.clear()
+    gather_live = false
+
+// The `/rd` entry over a unit.
+pub struct RdFile<U: RdUnit[e]>
+    unit: U
+
+// The word at `off` of the unit.
+fn word<U: RdUnit[e]>(u: U, off: Int) -> Int [e]
+    u.unit_byte(off) | (u.unit_byte(off + 1) << 8) | (u.unit_byte(off + 2) << 16) | (u.unit_byte(off + 3) << 24)
+
+// The word at `off` of the gathered bytes.
+fn gathered_word(off: Int) -> Int
+    (gather[off] as Int) | ((gather[off + 1] as Int) << 8) | ((gather[off + 2] as Int) << 16) | ((gather[off + 3] as Int) << 24)
+
+// Whether the unit holds a certificate: its first word is not the erased one.
+fn held<U: RdUnit[e]>(u: U) -> Bool [e]
+    word(u, 0) != 0xFFFFFFFF
+
+// Writes the gathered 128 bytes: an erase when they are all 0xFF, else the
+// certificate, into a unit that holds none.
+fn finish<U: RdUnit[e]>(u: U) -> Int [mutate, e]
+    var blank = true
+    for k in 0..32
+        if gathered_word(4 * k) != 0xFFFFFFFF
+            blank = false
+    if blank
+        if u.unit_erase() != 0
+            return EUNKNOWN
+        return EOK
+    if gathered_word(0) != rdcert.RD_MAGIC or (gathered_word(4) & 0xFFFF) != rdcert.RD_VERSION
+        return EINVAL
+    if held(u)
+        return EACCESSDENIED
+    for k in 0..32
+        let w = gathered_word(4 * k)
+        if w != 0xFFFFFFFF
+            if u.unit_word(4 * k, w) != 0
+                return EUNKNOWN
+    for k in 0..32
+        if word(u, 4 * k) != gathered_word(4 * k)
+            return EUNKNOWN
+    EOK
+
+impl DeviceFiles[mutate, e] for RdFile
+    fn dev_entry(self, var b: SmpBuf, name: Span) -> Int [mutate, e]
+        if smpfs.name_is(var b, name, RD_PATH)
+            return ENTRY_RD
+        0
+
+    fn dev_len(self, entry: Int) -> Int [mutate, e]
+        if held(self.unit)
+            return rdcert.RD_HEAD_BYTES
+        0 - 1
+
+    fn dev_read(self, entry: Int, off: Int, n: Int, var out: SmpBuf) -> Int [mutate, e]
+        if not held(self.unit)
+            return ENOENT
+        if off < 0 or n < 0 or off + n > rdcert.RD_HEAD_BYTES
+            return EINVAL
+        for i in 0..n
+            let _ = out.push(self.unit.unit_byte(off + i) as u8)
+        EOK
+
+    fn dev_write(self, entry: Int, var b: SmpBuf, off: Int, total: Int, data: Span) -> Int [mutate, e]
+        if off == 0
+            if total > rdcert.RD_HEAD_BYTES
+                return EMSGSIZE
+            if total != rdcert.RD_HEAD_BYTES
+                return EINVAL
+            gather.clear()
+            gather_total = total
+            gather_live = true
+        else if not gather_live or off != gather.len()
+            return EINVAL
+        if gather.len() + data.n > gather_total
+            return EINVAL
+        for i in 0..data.n
+            let _ = gather.push(b[data.at + i])
+        if gather.len() < gather_total
+            return EOK
+        gather_live = false
+        finish(self.unit)
+
+// The board's certificate unit: `bytes` from `start`, read as memory and
+// programmed and erased through hal.boot, which reaches the status region.
+pub @value
+struct BoardRd
+    start: Int
+    bytes: Int
+
+// The unit at these addresses, from `bsp.board.flash_rd_start()` and
+// `bsp.board.flash_rd_bytes()`.
+pub fn board_rd(start: Int, bytes: Int) -> BoardRd
+    BoardRd { start: start, bytes: bytes }
+
+// cov: skip — a read is the core reading the flash as memory, and a program and an erase are hal.boot, which only a board has; the bench's run of the file group (docs/embedded/bootloader.md, Signing) reads and writes the unit through it
+impl RdUnit[hw] for BoardRd
+    fn unit_byte(self, i: Int) -> Int [hw]
+        hw.mem_read8(self.start + i)
+
+    fn unit_word(self, off: Int, w: Int) -> Int [hw]
+        hal.boot.write_word(self.start + off, w)
+
+    fn unit_erase(self) -> Int [hw]
+        hal.boot.erase(self.start)

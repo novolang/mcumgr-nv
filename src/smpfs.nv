@@ -222,3 +222,76 @@ pub fn handle<F: FileStore[e]>(files: F, var s: Smp, h: SmpHdr) -> Int [mutate, 
     if h.id == 4 and h.op == OP_WRITE
         return smprsp.error(var s.tx, h, true, EOK)
     smprsp.error(var s.tx, h, true, ENOTSUP)
+
+// ── Device files ─────────────────────────────────────────────────────────
+//
+// A device-file table is the names a device serves from flash regions it
+// owns, looked up before the volume: `/rd`, the RD certificate's unit
+// (smprd.nv), is the first.  An entry has a mode its implementation keeps,
+// read-only or write-once, and answers ENOTSUP or EACCESSDENIED to a write
+// the mode refuses.  The table is a trait the application fills, so a
+// product adds entries of its own; `Devices` puts a table before a
+// `FileStore`, and the volume's files keep their paths.
+
+// What the file group needs of a table of device files.  An entry is a
+// number above 0 that `dev_entry` gives a name; 0 is no entry.
+pub trait DeviceFiles[e]
+    // The number of the entry the name, a span of the request buffer `b`, is; 0 when it is none.
+    fn dev_entry(self, var b: SmpBuf, name: Span) -> Int [e]
+    // The length of the entry's file, -1 when it holds none.
+    fn dev_len(self, entry: Int) -> Int [e]
+    // Appends the `n` bytes at `off` of the entry's file to `out`.
+    fn dev_read(self, entry: Int, off: Int, n: Int, var out: SmpBuf) -> Int [e]
+    // Takes the bytes of `data`, a span of `b`, at `off` of the entry's file, whose whole length is `total` when `off` is 0.
+    fn dev_write(self, entry: Int, var b: SmpBuf, off: Int, total: Int, data: Span) -> Int [e]
+
+// A table with no entries.
+pub @value
+struct NoDeviceFiles
+    id: Int
+
+impl DeviceFiles[mutate] for NoDeviceFiles
+    fn dev_entry(self, var b: SmpBuf, name: Span) -> Int [mutate]
+        0
+
+    fn dev_len(self, entry: Int) -> Int [mutate]
+        0 - 1
+
+    fn dev_read(self, entry: Int, off: Int, n: Int, var out: SmpBuf) -> Int [mutate]
+        ENOENT
+
+    fn dev_write(self, entry: Int, var b: SmpBuf, off: Int, total: Int, data: Span) -> Int [mutate]
+        ENOTSUP
+
+// Whether the name, a span of the request buffer `b`, is the text `want`.
+pub fn name_is(var b: SmpBuf, name: Span, want: Str) -> Bool
+    if name.n != str.len(want)
+        return false
+    for i in 0..name.n
+        if (b[name.at + i] as Int) != str.byte_at_or(want, i, 0)
+            return false
+    true
+
+// The files of a volume with a table of device files before it.
+pub struct Devices<D: DeviceFiles[d], F: FileStore[f]>
+    dev: D
+    files: F
+
+impl FileStore[mutate, d, f] for Devices
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [mutate, d, f]
+        let en = self.dev.dev_entry(var b, name)
+        if en > 0
+            return self.dev.dev_len(en)
+        self.files.file_len(var b, name)
+
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [mutate, d, f]
+        let en = self.dev.dev_entry(var b, name)
+        if en > 0
+            return self.dev.dev_read(en, off, n, var out)
+        self.files.file_read(var b, name, off, n, var out)
+
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [mutate, d, f]
+        let en = self.dev.dev_entry(var b, name)
+        if en > 0
+            return self.dev.dev_write(en, var b, off, total, data)
+        self.files.file_write(var b, name, off, total, data)

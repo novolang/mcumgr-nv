@@ -7,6 +7,10 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
 ## 0.2.0 — 2026-11-15
 
+- The file group has a table of device files, looked up before the volume: `smpfs.DeviceFiles`, `NoDeviceFiles` and `Devices`, which puts a table
+  before any `FileStore`.  `smprd.RdFile` is its first entry, `/rd`, the unit of a bootloader's status region that holds the RD certificate
+  (novoboot's `rdcert.nv`): write-once, with 128 bytes of `0xFF` as the revocation, read back after the write, and never in the volume.
+  `smprd.board_rd` is the board's unit.  `tests/rd_tests.nv` has 15 cases.
 - The host client is the package smp-client-nv, which depends on this one.  `smpclient`, `smpcli`, the `mcumgr-nv` command (`src/main.nv`) and
   the `main` key of the manifest are gone from this package: it is a library with the `host_server` example and the device programs, and has no
   command.  `smpclient`'s `Wire` trait is smp-client-nv's `smptransport.Wire`, beside a `Transport` trait that carries a packet at a time.

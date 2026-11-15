@@ -122,7 +122,8 @@ length, the group, the sequence number and the command.  The body is the map
 | `smpstate` | The session: two packet buffers, the queue of responses that wait, the receiver and the progress of an upload. |
 | `smpimg` | The image group and the `ImageStore` trait it asks of a device. |
 | `smpos` | The OS group and the `OsInfo` trait. |
-| `smpfs` | The file group (download, upload, status, CRC-32, supported types, close), the `FileStore` trait and `NoFiles`. |
+| `smpfs` | The file group (download, upload, status, CRC-32, supported types, close), the `FileStore` trait and `NoFiles`; the `DeviceFiles` trait, the table of device files, and `Devices`, which puts a table before a `FileStore`. |
+| `smprd` | The RD certificate as the device file `/rd`: `RdFile`, a `DeviceFiles` entry over an `RdUnit` (`BoardRd` is the board's unit), write-once, with the erased pattern as the revocation. |
 | `smpnvfs` | `NvfsFiles`, a `FileStore` over a mounted novofs volume, and `size`, `read` and `write`, the three calls a program's own store makes. |
 | `smpdata` | The data region as image 1: the `DataStore` trait, the check of the first block, and the upload. |
 | `smpsess` | `handle`, which answers one request, `answer`, which queues the response behind the ones that wait, and `feed`, which takes one byte of a line; `handle_with`, `answer_with` and `feed_with` for a device with a data region. |
@@ -143,6 +144,27 @@ packet into `sess.rx` and calls `smpsess.handle`, which leaves the response in
 `sess.tx`.  A host talks to a device with the commands of smp-client-nv
 (`smp-client-nv`, and `novo update` of the toolchain), or with `mcumgr`,
 nRF Connect Device Manager or `smpmgr`.
+
+## Device files
+
+A device serves some files from flash regions it owns, not from its volume: the RD certificate of a production device, which the bootloader
+reads at every start, is one.  The file group looks a name up in a table of device files before the volume.  `smpfs.DeviceFiles` is the
+table, a trait with four methods (`dev_entry` gives a name an entry number, `dev_len`, `dev_read` and `dev_write` serve the entry), and an
+entry keeps its own mode: read-only answers `ENOTSUP` to a write, write-once answers `EACCESSDENIED` to a second one.
+`smpfs.Devices { dev: table, files: store }` is the `FileStore` that asks the table first and the store otherwise, so the volume's files keep
+their paths and a name the table does not know is the volume's.
+
+`smprd.RdFile` is the first entry, `/rd`, the unit of the status region that holds the certificate (`docs/embedded/bootloader.md` of the
+novo-lang repository, Signing).  `status` gives 128 bytes while the unit holds a certificate and `ENOENT` while it is erased; `file` and `hash`
+read it back.  An upload is gathered in RAM, 128 bytes, and written when the last piece has arrived, then read back: a unit that holds a
+certificate answers `EACCESSDENIED`, bytes that are not a certificate (the magic `NRDC` and version 1) `EINVAL`, and 128 bytes that are all
+`0xFF` erase the unit, which revokes the certificate.  The server does not check the signature; the bootloader does, at its next start.
+
+```novo
+let rd = smprd.RdFile { unit: smprd.board_rd(bsp.board.flash_rd_start(), bsp.board.flash_rd_bytes()) }
+let files = smpfs.Devices { dev: rd, files: smpnvfs.NvfsFiles { vol: vol } }
+// ... smpsess.handle(store, os, files, var sess, n)
+```
 
 ## The rules a user needs
 
@@ -411,6 +433,7 @@ novo test tests/cbor_tests.nv      #  7: the header and the flat maps
 novo test tests/serial_tests.nv    #  3: the CRC-16 and the framing
 novo test tests/session_tests.nv   #  9: requests through the framing, the OS group, errors
 novo test tests/fs_tests.nv        # 11: the file group, the checksum and the supported types
+novo test tests/rd_tests.nv        # 15: the RD certificate as `/rd`: written in pieces, read back, write-once, revoked, refused, and the volume beside it
 novo test tests/nvfs_tests.nv      #  6: the file group over a novofs volume
 novo test tests/data_tests.nv      # 15: the data region as image 1, the vectors of the toolchain's check, a cut at each flash operation
 novo test tests/image_tests.nv     # 18: the image group, resume, a power cut at every flash operation, the marks of a swap

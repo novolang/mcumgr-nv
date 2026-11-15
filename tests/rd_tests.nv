@@ -1,0 +1,344 @@
+// rd_tests: the RD certificate as the device file `/rd` of the file group,
+// over a unit in RAM and a volume that holds a file of its own.
+//
+//   novo test tests/rd_tests.nv
+//
+// The certificate is the one `novo image rd` made for the device
+// 0123456789abcdef (orbit/novoboot/tests/rd_tests.nv carries the same
+// bytes); the unit is 512 bytes, the certificate's 128 and the bootloader's
+// tail, read as erased until a write.  The legs: the entry looked up before
+// the volume and the volume's files untouched; a status, a download and a
+// hash of an erased unit and of a held one; an upload in pieces written
+// when the last has arrived, read back as the bytes sent; write-once; the
+// erased pattern as the revocation; and the refusals.
+
+use std.test
+use std.bytes
+use bootram
+use smphdr
+use smpcbor
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpfs
+use smpram
+use smprd
+use smpreq
+
+var unit_mem: Vec[u8; 512] = Vec.new()
+var fail_at                = 0 - 1
+var drop_at                = 0 - 1
+var erase_fails            = false
+
+// A unit in RAM: bytes read, a word programmed once (a word already written
+// refuses the program, as flash does), the unit erased.  `fail_at` is a word
+// offset whose program answers 1, for the leg of a flash that refuses; `drop_at`
+// one whose program answers 0 and stores nothing, for a word that does not read
+// back; `erase_fails` makes the erase answer 1.
+@value
+struct RamRd
+    id: Int
+
+impl RdUnit[mutate] for RamRd
+    fn unit_byte(self, i: Int) -> Int [mutate]
+        unit_mem[i] as Int
+
+    fn unit_word(self, off: Int, w: Int) -> Int [mutate]
+        if off == fail_at
+            return 1
+        if off == drop_at
+            return 0
+        for j in 0..4
+            if (unit_mem[off + j] as Int) != 0xFF
+                return 2
+            unit_mem[off + j] = ((w >> (8 * j)) & 255) as u8
+        0
+
+    fn unit_erase(self) -> Int [mutate]
+        if erase_fails
+            return 1
+        for i in 0..512
+            unit_mem[i] = 0xFF as u8
+        0
+
+var s   = smpstate.session()
+var ram = bootram.ram_slots(256, 64)
+var seq = 0
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(256, 64)
+    smpboot.set_policy(256, 1, 1, 0)
+    s = smpstate.session()
+    seq = 0
+    fail_at = 0 - 1
+    drop_at = 0 - 1
+    erase_fails = false
+    let _ = smpram.ram_file()
+    smprd.forget()
+    unit_mem.clear()
+    for _i in 0..512
+        let _ = unit_mem.push(0xFF as u8)
+
+fn next_seq() -> Int [mutate]
+    seq = (seq + 1) & 0xFF
+    seq
+
+fn table() -> Devices<RdFile<RamRd>, RamFile>
+    Devices { dev: RdFile { unit: RamRd { id: 0 } }, files: RamFile { id: 0 } }
+
+fn call(n: Int) -> Int [mutate]
+    smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), table(), var s, n)
+
+fn cert_hex() -> Str
+    str.join([
+        "4e52444301000300030000000200000067452301efcdab89000000000000000029acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+        "4027dde2aaad07298b275d0ce59ca6ab83fc17aa068f0e26e18a852b0cac79a0e05276625a648ffeb769b418621bee3677470339fd9bb138075e1e397228b90f"
+    ], "")
+
+fn cert() -> Bytes
+    bytes.from_hex(cert_hex()) ?? bytes.zeros(0)
+
+fn blank() -> Bytes
+    var out: [Int] = []
+    for _i in 0..128
+        list.push(out, 0xFF)
+    bytes.from_byte_list(out)
+
+// Sends `file` as `name`, `chunk` bytes at a time; the code of the last answer.
+fn upload(name: Str, file: Bytes, chunk: Int) -> Int [mutate]
+    var off = 0
+    var rc = 0
+    for _r in 0..200
+        if off < bytes.len(file)
+            var n = bytes.len(file) - off
+            if n > chunk
+                n = chunk
+            let m = smpreq.fs_upload(var s.rx, next_seq(), 0, name, file, off, n)
+            let t = call(m)
+            rc = smpreq.rc_of(var s.tx)
+            if rc != 0
+                return rc
+            off = smpreq.uint_of(var s.tx, "off", off)
+    rc
+
+fn status_len(name: Str) -> Int [mutate]
+    let m = smpreq.fs_status(var s.rx, next_seq(), 0, name)
+    let t = call(m)
+    if smpreq.rc_of(var s.tx) != 0
+        return 0 - smpreq.rc_of(var s.tx)
+    smpreq.uint_of(var s.tx, "len", 0 - 1)
+
+// Whether the unit's first `n` bytes are the file's.
+fn unit_is(file: Bytes, n: Int) -> Bool
+    for i in 0..n
+        if (unit_mem[i] as Int) != (bytes.byte_at(file, i) ?? 0 - 1)
+            return false
+    true
+
+@test
+fn test_an_erased_unit_holds_no_file() [io, mutate]
+    fresh()
+    test.assert_eq(status_len("/rd"), 0 - ENOENT)
+    let d = smpreq.fs_download(var s.rx, next_seq(), 0, "/rd", 0)
+    let t = call(d)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    let h = smpreq.fs_hash(var s.rx, next_seq(), 0, "/rd", "crc32", 0, 0)
+    let t2 = call(h)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+
+@test
+fn test_a_certificate_is_written_and_read_back_as_sent() [io, mutate]
+    fresh()
+    test.assert_eq(upload("/rd", cert(), 40), 0)
+    test.assert(unit_is(cert(), 128))
+
+    test.case("the tail is the bootloader's and stays erased")
+    var erased = true
+    for i in 128..512
+        if (unit_mem[i] as Int) != 0xFF
+            erased = false
+    test.assert(erased)
+
+    test.case("the status gives 128 bytes")
+    test.assert_eq(status_len("/rd"), 128)
+
+    test.case("a download gives the bytes sent, as the probe's write holds them")
+    let d = smpreq.fs_download(var s.rx, next_seq(), 0, "/rd", 0)
+    let t = call(d)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let data = smpcbor.find(var s.tx, SMP_HDR_BYTES, "data")
+    test.assert_eq(data.arg, 128)
+    var same = true
+    for i in 0..128
+        if (s.tx[data.at + i] as Int) != (bytes.byte_at(cert(), i) ?? 0 - 1)
+            same = false
+    test.assert(same)
+
+    test.case("a download past the end is refused")
+    let p = smpreq.fs_download(var s.rx, next_seq(), 0, "/rd", 129)
+    let t2 = call(p)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+    test.case("the hash is a CRC-32 of the 128 bytes")
+    let h = smpreq.fs_hash(var s.rx, next_seq(), 0, "/rd", "crc32", 0, 128)
+    let t3 = call(h)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 128)
+    test.assert_eq(smpreq.uint_of(var s.tx, "output", 0 - 1), 4171896484)
+
+@test
+fn test_one_piece_is_enough() [io, mutate]
+    fresh()
+    test.assert_eq(upload("/rd", cert(), 128), 0)
+    test.assert(unit_is(cert(), 128))
+
+@test
+fn test_a_unit_that_holds_a_certificate_is_not_written_over() [io, mutate]
+    fresh()
+    test.assert_eq(upload("/rd", cert(), 64), 0)
+    test.assert_eq(upload("/rd", cert(), 64), EACCESSDENIED)
+    test.assert(unit_is(cert(), 128))
+
+@test
+fn test_the_erased_pattern_revokes() [io, mutate]
+    fresh()
+    test.assert_eq(upload("/rd", cert(), 100), 0)
+    test.assert_eq(upload("/rd", blank(), 100), 0)
+    test.assert_eq(status_len("/rd"), 0 - ENOENT)
+
+    test.case("an erase of an erased unit is no error, and a certificate can then be written again")
+    test.assert_eq(upload("/rd", blank(), 128), 0)
+    test.assert_eq(upload("/rd", cert(), 128), 0)
+    test.assert_eq(status_len("/rd"), 128)
+
+@test
+fn test_what_is_no_certificate_is_refused() [io, mutate]
+    fresh()
+    let junk = bytes.zeros(128)
+    test.assert_eq(upload("/rd", junk, 128), EINVAL)
+    test.assert_eq(status_len("/rd"), 0 - ENOENT)
+
+    test.case("a certificate of another version")
+    test.assert_eq(upload("/rd", bytes.set_u8(bytes.clone(cert()), 4, 2), 128), EINVAL)
+
+    test.case("a file of another length")
+    test.assert_eq(upload("/rd", bytes.zeros(100), 100), EINVAL)
+    test.assert_eq(upload("/rd", bytes.zeros(200), 100), EMSGSIZE)
+    test.assert_eq(status_len("/rd"), 0 - ENOENT)
+
+@test
+fn test_a_cut_upload_writes_nothing_and_a_wrong_offset_is_refused() [io, mutate]
+    fresh()
+    let a = smpreq.fs_upload(var s.rx, next_seq(), 0, "/rd", cert(), 0, 60)
+    let t = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert_eq(status_len("/rd"), 0 - ENOENT)
+    let b = smpreq.fs_upload(var s.rx, next_seq(), 0, "/rd", cert(), 70, 58)
+    let t2 = call(b)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+    test.assert_eq(status_len("/rd"), 0 - ENOENT)
+
+    test.case("a piece with no start")
+    fresh()
+    let c = smpreq.fs_upload(var s.rx, next_seq(), 0, "/rd", cert(), 60, 68)
+    let t3 = call(c)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+@test
+fn test_a_flash_that_refuses_a_word_is_reported() [io, mutate]
+    fresh()
+    fail_at = 8
+    test.assert_eq(upload("/rd", cert(), 128), EUNKNOWN)
+
+@test
+fn test_a_word_that_is_not_erased_is_reported() [io, mutate]
+    fresh()
+    // The certificate's first word is erased, a later one is not, so the
+    // program of it is refused.
+    unit_mem[4] = 0 as u8
+    test.assert_eq(upload("/rd", cert(), 128), EUNKNOWN)
+
+@test
+fn test_a_word_that_does_not_read_back_is_reported() [io, mutate]
+    fresh()
+    drop_at = 8
+    test.assert_eq(upload("/rd", cert(), 128), EUNKNOWN)
+
+@test
+fn test_an_erase_that_fails_is_reported() [io, mutate]
+    fresh()
+    test.assert_eq(upload("/rd", cert(), 128), 0)
+    erase_fails = true
+    test.assert_eq(upload("/rd", blank(), 128), EUNKNOWN)
+    test.assert_eq(status_len("/rd"), 128)
+
+@test
+fn test_a_piece_past_the_end_of_the_file_is_refused() [io, mutate]
+    fresh()
+    let a = smpreq.fs_upload(var s.rx, next_seq(), 0, "/rd", cert(), 0, 100)
+    let t = call(a)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let b = smpreq.fs_upload(var s.rx, next_seq(), 0, "/rd", cert(), 100, 60)
+    let t2 = call(b)
+    test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
+
+@test
+fn test_the_entry_guards_its_own_reads() [io, mutate]
+    fresh()
+    let f = RdFile { unit: RamRd { id: 0 } }
+    var sink = s.tx
+    test.assert_eq(f.dev_read(ENTRY_RD, 0, 4, var sink), ENOENT)
+    test.assert_eq(upload("/rd", cert(), 128), 0)
+    test.assert_eq(f.dev_read(ENTRY_RD, 100, 40, var sink), EINVAL)
+    test.assert_eq(f.dev_read(ENTRY_RD, 0 - 1, 4, var sink), EINVAL)
+    test.assert_eq(f.dev_read(ENTRY_RD, 0, 4, var sink), 0)
+    let u = smprd.board_rd(0x12E00, 512)
+    test.assert_eq(u.start, 0x12E00)
+    test.assert_eq(u.bytes, 512)
+
+@test
+fn test_the_volume_keeps_its_files() [io, mutate]
+    fresh()
+    var out: [Int] = []
+    for i in 0..300
+        list.push(out, (i * 7) & 0xFF)
+    let file = bytes.from_byte_list(out)
+    test.assert_eq(upload("/etc/config", file, 150), 0)
+    test.assert_eq(status_len("/etc/config"), 300)
+    test.assert_eq(status_len("/rd"), 0 - ENOENT)
+    test.assert_eq(upload("/rd", cert(), 128), 0)
+    test.assert_eq(status_len("/etc/config"), 300)
+    test.assert_eq(status_len("/rd"), 128)
+
+    test.case("a name that begins like the entry's is a file of the volume")
+    test.assert_eq(upload("/rdx", file, 150), 0)
+    test.assert_eq(status_len("/rdx"), 300)
+    test.assert_eq(status_len("/r"), 0 - ENOENT)
+
+    test.case("a name of the entry's length that differs in one byte is a file of the volume")
+    test.assert_eq(status_len("/re"), 0 - ENOENT)
+    test.assert_eq(upload("/re", file, 150), 0)
+    test.assert_eq(status_len("/re"), 300)
+    let d = smpreq.fs_download(var s.rx, next_seq(), 0, "/re", 0)
+    let t = call(d)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 300)
+
+@test
+fn test_a_table_with_no_entries_serves_the_volume_alone() [io, mutate]
+    fresh()
+    let none = Devices { dev: NoDeviceFiles { id: 0 }, files: RamFile { id: 0 } }
+    let m = smpreq.fs_status(var s.rx, next_seq(), 0, "/rd")
+    let t = smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), none, var s, m)
+    test.assert_eq(smpreq.rc_of(var s.tx), ENOENT)
+    let w = smpreq.fs_upload(var s.rx, next_seq(), 0, "/x", cert(), 0, 128)
+    let t2 = smpsess.handle(smpboot.ram_store(ram), smpsim.sim_os(ram), none, var s, w)
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    let nd = NoDeviceFiles { id: 0 }
+    let p = smpfs.name_is(var s.rx, Span { at: 0, n: 0 }, "")
+    test.assert(p)
+    test.assert_eq(nd.dev_len(1), 0 - 1)
+    var sink = s.tx
+    test.assert_eq(nd.dev_read(1, 0, 0, var sink), ENOENT)
+    test.assert_eq(nd.dev_write(1, var s.rx, 0, 0, Span { at: 0, n: 0 }), ENOTSUP)
