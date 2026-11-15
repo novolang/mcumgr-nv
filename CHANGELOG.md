@@ -29,6 +29,11 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
   request is the offset the transfer goes on from; `test` and `confirm` that name the hash answer ENOENT and `erase` works.  A power cut inside
   the last page leaves a page written in part that counts as written; the hash check of `test` and `confirm` refuses it.  `tests/image_tests.nv`
   has 3 tests more, and the power-cut loop lists slot 1 only for a whole image.
+- The dependency on novoboot is the range `^0.2.1` of the registry, in place of the path to the monorepo.
+- The suites follow `smp_buf_bytes`, `chunk_bytes` and `max_file_bytes`: the case of a full buffer, the queue that does not take a second response, the packet
+  that does not fit, the pieces of a download, the file larger than the store and the figures of `smpbudget` are computed from the keys and not written for the
+  defaults, so that `novo config ci` passes at the largest values of the schema.  The schema's `min_build` of `smp_buf_bytes` (512) and of `max_file_bytes`
+  (1024) say where the tested range begins: the suites send images and a file of 700 bytes, which a buffer of 128 or a store of 64 cannot hold.
 
 ## 0.1.1 — 2026-11-14
 

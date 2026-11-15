@@ -198,7 +198,7 @@ fn test_a_package_and_a_file_travel_whole() [io, fs, mutate]
     let nothing = tmp("none")
     test.assert_eq(smpclient.fs_download(Loop { id: 0 }, "/empty", nothing, 100, 1), 0)
     test.assert_eq(smpclient.fs_download(Loop { id: 0 }, "/absent", nothing, 100, 1), ENOENT)
-    test.assert_eq(smpclient.fs_upload(Loop { id: 0 }, "/big", payload(2000, 1), 100, 1), EMSGSIZE)
+    test.assert_eq(smpclient.fs_upload(Loop { id: 0 }, "/big", payload(mcumgr_nv.CONFIG.MAX_FILE_BYTES + 1, 1), 100, 1), EMSGSIZE)
     test.assert_eq(smpclient.fs_download(Loop { id: 0 }, "/empty", "/nonexistent-dir/x", 100, 1), EUNKNOWN)
     let _ = fs.delete(nothing)
 

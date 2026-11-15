@@ -160,16 +160,17 @@ fn test_a_packet_longer_than_it_says_or_than_the_buffer_is_dropped() [io, mutate
 
     test.case("a packet that does not fit the buffer is dropped when the buffer is full")
     var long: [Int] = []
-    list.push(long, 0x03)
-    list.push(long, 0x20)
+    let announce = mcumgr_nv.CONFIG.SMP_BUF_BYTES + 288
+    list.push(long, announce / 256)
+    list.push(long, announce % 256)
     for i in 0..90
         list.push(long, i)
     test.assert_eq(feed_text(initial(long)), 0)
-    // Seven more lines of 93 bytes take the packet past 512 bytes.
+    // Lines of 93 bytes enough to take the packet past the buffer.
     var line: [Int] = []
     for i in 0..93
         list.push(line, i)
-    for _k in 0..6
+    for _k in 0..(mcumgr_nv.CONFIG.SMP_BUF_BYTES / 93 + 2)
         test.assert_eq(feed_text("\x04\x14" + b64(line) + "\n"), 0)
     test.assert(rx.dropped >= 3)
 
@@ -373,8 +374,8 @@ fn test_the_values_the_parts_start_from() [io, mutate]
 
 @test
 fn test_the_storage_the_schema_counts_is_the_storage_the_session_takes() [io, mutate]
-    test.assert_eq(smpbudget.session_bytes(), 1664 + 512)
-    test.assert_eq(smpbudget.total_bytes(), 1664 + 512 + 1024)
+    test.assert_eq(smpbudget.session_bytes(), mcumgr_nv.CONFIG.SMP_BUF_BYTES * 3 + 640)
+    test.assert_eq(smpbudget.total_bytes(), mcumgr_nv.CONFIG.SMP_BUF_BYTES * 3 + 640 + mcumgr_nv.CONFIG.MAX_FILE_BYTES)
 
 // ── A restart that finds the image on trial ─────────────────────────────
 

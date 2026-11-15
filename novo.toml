@@ -63,11 +63,14 @@ novoboot = "^0.2.1"
 # Package configuration (docs/config.md).  The three keys size the buffers of a
 # session; smpbudget.nv adds them up and holds the sum to the total that
 # `novo config explain` prints.
+# The suites send packages and images through a buffer of 512 bytes at least (image_tests.nv, queue_tests.nv, session_tests.nv): the minimum
+# config of `novo config ci` builds with 512, though the schema allows 128 for a device that serves echo and file requests only.
 [config.smp_buf_bytes]
 type       = "int"
 default    = 512
 min        = 128
 max        = 4096
+min_build  = 512
 unit       = "bytes"
 bytes_expr = "smp_buf_bytes * 3 + 512 + 128"
 doc        = "size of the buffer one request is reassembled in, of the buffer one response is written to and of the queue of responses that wait to be sent, in octets; the answer of the OS group's parameters request"
@@ -81,11 +84,13 @@ unit       = "bytes"
 at_most    = "smp_buf_bytes"
 doc        = "most file octets one download response carries; a download response also holds its keys, so the chunk is at most 64 less than smp_buf_bytes"
 
+# The suites hold a file of 700 bytes (fs_tests.nv, client_tests.nv), so the minimum config builds with 1024, though the schema allows 64.
 [config.max_file_bytes]
 type       = "int"
 default    = 1024
 min        = 64
 max        = 65536
+min_build  = 1024
 unit       = "bytes"
 bytes      = 1
 doc        = "largest file the RAM file store accepts, in octets"

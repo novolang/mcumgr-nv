@@ -30,8 +30,8 @@ var s                   = smpstate.session()
 var ram                 = bootram.ram_slots(256, 64)
 var req: SmpBuf         = Vec.new()
 var rsp: SmpBuf         = Vec.new()
-var up: Vec[u8; 4096]   = Vec.new()
-var down: Vec[u8; 4096] = Vec.new()
+var up: Vec[u8; 8192]   = Vec.new()
+var down: Vec[u8; 8192] = Vec.new()
 var back                = smpserial.rx_new()
 var seq                 = 0
 
@@ -127,9 +127,8 @@ fn test_an_echo_is_answered_through_the_framing() [io, mutate]
 
     test.case("a text that fills the buffer comes back whole")
     var huge = ""
-    for _i in 0..49
-        huge = huge + "0123456789"
-    huge = huge + "012345"
+    for _i in 0..(req.capacity() - 16)
+        huge = huge + "a"
     let n3 = smpreq.echo(var req, next_seq(), 0, huge)
     test.assert_eq(n3, req.capacity() - 2)
     let m3 = roundtrip(n3)

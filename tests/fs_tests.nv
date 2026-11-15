@@ -49,7 +49,7 @@ fn data(n: Int, salt: Int) -> Bytes
 fn upload(name: Str, file: Bytes, chunk: Int) -> Int [mutate]
     var off = 0
     var rc = 0
-    for _r in 0..200
+    for _r in 0..2000
         if off < bytes.len(file) or off == 0 and bytes.len(file) == 0
             var n = bytes.len(file) - off
             if n > chunk
@@ -80,7 +80,7 @@ fn test_a_file_is_uploaded_and_downloaded_in_pieces() [io, mutate]
     var off = 0
     var pieces = 0
     var same = true
-    for _r in 0..20
+    for _r in 0..100
         if off < 700
             let m = smpreq.fs_download(var s.rx, next_seq(), 0, "/etc/config", off)
             let t2 = call(m)
@@ -96,7 +96,7 @@ fn test_a_file_is_uploaded_and_downloaded_in_pieces() [io, mutate]
             pieces = pieces + 1
     test.assert(same)
     test.assert_eq(off, 700)
-    test.assert_eq(pieces, 3)
+    test.assert_eq(pieces, (700 + mcumgr_nv.CONFIG.CHUNK_BYTES - 1) / mcumgr_nv.CONFIG.CHUNK_BYTES)
 
     test.case("a download at the end answers an empty piece")
     let e = smpreq.fs_download(var s.rx, next_seq(), 0, "/etc/config", 700)
@@ -170,7 +170,7 @@ fn test_a_file_larger_than_the_store_is_refused_and_the_held_file_stays() [io, m
     fresh()
     let file = data(300, 9)
     test.assert_eq(upload("/keep", file, 100), 0)
-    let big = data(1025, 2)
+    let big = data(mcumgr_nv.CONFIG.MAX_FILE_BYTES + 1, 2)
     let m = smpreq.fs_upload(var s.rx, next_seq(), 0, "/big", big, 0, 100)
     let t = call(m)
     test.assert_eq(smpreq.rc_of(var s.tx), EMSGSIZE)
@@ -179,7 +179,7 @@ fn test_a_file_larger_than_the_store_is_refused_and_the_held_file_stays() [io, m
     test.assert_eq(smpreq.uint_of(var s.tx, "len", 0 - 1), 300)
 
     test.case("a file of exactly the store's size fits")
-    test.assert_eq(upload("/full", data(1024, 4), 200), 0)
+    test.assert_eq(upload("/full", data(mcumgr_nv.CONFIG.MAX_FILE_BYTES, 4), 200), 0)
 
     test.case("a name of 65 bytes is too long")
     var long = ""

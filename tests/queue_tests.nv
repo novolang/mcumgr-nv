@@ -92,13 +92,14 @@ fn test_responses_leave_the_queue_oldest_first() [mutate]
 fn test_a_response_that_does_not_fit_is_not_queued() [mutate]
     var q: OutBuf = Vec.new()
     var t: SmpBuf = Vec.new()
-    for i in 0..300
+    let n = mcumgr_nv.CONFIG.SMP_BUF_BYTES / 2 + 44
+    for i in 0..n
         let _ = t.push(i as u8)
-    test.assert(smpout.push(var q, var t, 300))
-    test.assert(not smpout.push(var q, var t, 300))
-    test.assert_eq(q.len(), 302)
+    test.assert(smpout.push(var q, var t, n))
+    test.assert(not smpout.push(var q, var t, n))
+    test.assert_eq(q.len(), n + 2)
     test.assert(not smpout.push(var q, var t, 0))
-    test.assert_eq(smpout.free(var q), q.capacity() - 302)
+    test.assert_eq(smpout.free(var q), q.capacity() - (n + 2))
     smpout.clear(var q)
     test.assert_eq(q.len(), 0)
 
@@ -174,7 +175,7 @@ fn test_an_upload_that_finds_no_room_is_told_the_offset_to_send_again() [io, mut
     var filler: SmpBuf = Vec.new()
     for i in 0..30
         let _ = filler.push(0xAA as u8)
-    for _k in 0..20
+    for _k in 0..400
         if smpout.free(var s.out) >= 64
             let _ = smpout.push(var s.out, var filler, 30)
     test.assert(smpout.free(var s.out) < 64)
@@ -185,7 +186,7 @@ fn test_an_upload_that_finds_no_room_is_told_the_offset_to_send_again() [io, mut
     let m1 = send_piece(img, 300, 40)
     test.assert(m1 > 0)
     var skipped = 0
-    for _k in 0..20
+    for _k in 0..400
         if smpout.front_len(var s.out) == 30
             smpout.pop(var s.out)
             skipped = skipped + 1
@@ -200,7 +201,7 @@ fn test_a_response_that_finds_the_queue_full_is_counted() [io, mutate]
     var filler: SmpBuf = Vec.new()
     for i in 0..30
         let _ = filler.push(0xAA as u8)
-    for _k in 0..20
+    for _k in 0..400
         if smpout.free(var s.out) >= 32
             let _ = smpout.push(var s.out, var filler, 30)
     test.assert(smpout.free(var s.out) < 16)
