@@ -160,7 +160,7 @@ read it back.  An upload is gathered in RAM, 128 bytes, and written when the las
 certificate answers `EACCESSDENIED`, bytes that are not a certificate (the magic `NRDC` and version 1) `EINVAL`, and 128 bytes that are all
 `0xFF` erase the unit, which revokes the certificate.  The server does not check the signature; the bootloader does, at its next start.
 
-```novo
+```novo ignore
 let rd = smprd.RdFile { unit: smprd.board_rd(bsp.board.flash_rd_start(), bsp.board.flash_rd_bytes()) }
 let files = smpfs.Devices { dev: rd, files: smpnvfs.NvfsFiles { vol: vol } }
 // ... smpsess.handle(store, os, files, var sess, n)
