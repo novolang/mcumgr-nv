@@ -5,6 +5,20 @@ All notable changes to mcumgr-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased
+
+- `examples/nrf52840_external/`: the program of `examples/nrf52840_device.nv` as a project whose `[flash]` table puts the data region on the
+  MX25R6435F beside the nRF52840 (`data = { device = "mx25r6435f", start = 0x400000, bytes = 0x40000 }`), for a toolchain that has the
+  form.  No module of the package changes.
+- `examples/nrf52840_staged/`: the same program as a project whose `[flash]` table is the staged layout: slot A is every page of the chip's flash
+  above the bootloader and the status region, and the update and the backup of slot A are ranges of the MX25R6435F.  The slot writer, `list` and
+  `image test` act on the staged range as on slot B, since the toolchain gives `slot_b` its address in the window the chip maps the part at; the
+  program starts the part with one call of `hal.boot.unit_bytes`.  No module of the package changes.
+
+- `examples/nrf52840_usb/`: the staged program with its serial line on the chip's own USB port.  `src/cdcport.nv` implements `SmpPort` over a
+  CDC-ACM function (usb-nv's `usbacm` over its `usbnrf` driver for the USBD), the host sees `/dev/ttyACMn` of 1209:0001 "nRF52840 SMP", and
+  `novo update --serial /dev/ttyACMn` reaches it; the debug probe's serial port carries nothing.  No module of the package changes.
+
 ## 0.2.0 — 2026-11-15
 
 - The file group has a table of device files, looked up before the volume: `smpfs.DeviceFiles`, `NoDeviceFiles` and `Devices`, which puts a table

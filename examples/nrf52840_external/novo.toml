@@ -1,0 +1,28 @@
+[package]
+name        = "nrf52840-external"
+version     = "0.1.0"
+description = "The SMP server of ../nrf52840_device.nv on an nRF52840-DK whose data region is on the MX25R6435F beside the chip: the same program, built with a [flash] table that puts the volume and the data image on the external flash."
+license     = "Apache-2.0"
+stability   = "experimental"
+main        = "src/main.nv"
+
+# The partition table of the DK (orbit/bsp/nordic/nrf52/nrf52840-dk/novo.toml) with the data region on the MX25R6435F, 256 KB at 4 MB into the
+# part, in place of the top 32 KB of the chip's flash, which the two slots take: 119 pages each (476 KB) in place of 115.  The board's `blocks`
+# directory holds the driver (nrf_qspi_nor.nv), and the program is the one of ../nrf52840_device.nv: it asks nvfs.region_flash() for its volume,
+# and the toolchain answers the external device.  Build it from this folder:
+#
+#   novo build --target=nrf52840-dk --hci-uart=physical --role=application src/main.nv
+[flash]
+bootloader  = [0x00000, 0x10000]
+status      = [0x10000, 0x1000]
+slot_a      = [0x11000, 0x77000]
+slot_b      = [0x88000, 0x77000]
+swap        = [0xFF000, 0x1000]
+data        = { device = "mx25r6435f", start = 0x400000, bytes = 0x40000 }
+erase_units = [[0x1000, 256]]
+signing     = "optional"
+
+[dependencies]
+mcumgr-nv = { path = "../.." }
+novoboot  = "^0.2.1"
+novofs    = "^0.3.2"

@@ -1,0 +1,29 @@
+[package]
+name        = "nrf52840-staged"
+version     = "0.1.0"
+description = "The SMP server of ../nrf52840_device.nv on an nRF52840-DK whose update is staged on the MX25R6435F beside the chip: the same program, built with a [flash] table that gives slot A the chip's flash above the bootloader and puts slot B and the backup of slot A on the external flash."
+license     = "Apache-2.0"
+stability   = "experimental"
+main        = "src/main.nv"
+
+# The staged layout of the DK (orbit/bsp/nordic/nrf52/nrf52840-dk/tests/staged_slot/novo.toml): slot A is the 239 pages above the bootloader and the status
+# region, 956 KB in place of the 115 pages (460 KB) of the board's own table; the update is staged in the first 956 KB of the MX25R6435F, the backup of
+# slot A is the 956 KB after the first megabyte, and the data region is the 256 KB at 4 MB.  Build the program from this folder:
+#
+#   novo build --target=nrf52840-dk --hci-uart=physical --role=application src/main.nv
+#
+# and the bootloader from a copy of orbit/novoboot whose manifest has this table, with the program src/staged.nv.
+[flash]
+bootloader  = [0x00000, 0x10000]
+status      = [0x10000, 0x1000]
+slot_a      = [0x11000, 0xEF000]
+staged      = { device = "mx25r6435f", start = 0x000000, bytes = 0xEF000 }
+backup      = { device = "mx25r6435f", start = 0x100000, bytes = 0xEF000 }
+data        = { device = "mx25r6435f", start = 0x400000, bytes = 0x40000 }
+erase_units = [[0x1000, 256]]
+signing     = "optional"
+
+[dependencies]
+mcumgr-nv = { path = "../.." }
+novoboot  = "^0.2.1"
+novofs    = "^0.3.2"

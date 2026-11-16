@@ -1,0 +1,121 @@
+// cdcport: the nRF52840's own USB port as an SMP serial line.
+//
+// The chip's USBD (usb-nv's `usbnrf`) presents a CDC-ACM function, which the host binds as /dev/ttyACMn, and this module is the
+// bytes-in, bytes-out face of it that `smpserial` asks of a port: `take_byte` answers the next byte the host wrote, `put_byte` queues one
+// for the host.  Both run the device's loop (`usbdev.poll` and the function's class requests) when they find nothing to hand over, so the
+// program has no thread of its own for the bus.
+//
+// The wire is the J-Link-free route: nothing here touches the debug probe's serial port.  A packet of the CDC data endpoints is 64 bytes,
+// and a client's write of any length reaches the device as a run of such packets, which the line framing (lines of at most 128 bytes, each
+// ending in a newline) puts together again, so the pieces are harmless.  The bytes queued for the host go out as one packet when the queue
+// holds 64 or a line ends; when the host has not taken the previous packet within `FLUSH_POLLS` rounds of the loop, the packet is dropped
+// and `dropped` counts it, which a closed port on the host would otherwise turn into a program that waits for ever.
+//
+// State is module-level and named apart from the program's: two modules' `var`s of one name are one variable.
+
+use usbdesc
+use usbcdc
+use usbdev
+use usbacm
+use usbnrf
+use smpserial
+
+// pid.codes' test pair, the one the usb-nv examples use; Nordic's vendor number is Nordic's to hand out.
+const VID = 0x1209
+const PID = 0x0001
+
+// The rounds of the loop `flush` makes before it drops a packet the host has not taken.
+const FLUSH_POLLS = 40000
+
+var cdc_ctl: UsbNrf = usbnrf.nrf_usbd()
+var cdc_table: UsbDescriptors = usbdev.descriptors()
+var cdc_dev: UsbDevice = usbdev.device_with(64)
+var cdc_acm: UsbAcm = usbacm.acm(usbacm.default_config())
+var cdc_rx: Vec[u8; 64] = Vec.new()
+var cdc_tx: Vec[u8; 64] = Vec.new()
+var cdc_rx_at = 0
+var cdc_rx_len = 0
+var cdc_dropped = 0
+
+// Lays out the descriptors, a composite device of one CDC-ACM function with three strings, and puts the device on the bus: the pull-up
+// is off for 100 ms first, so a host that saw an earlier image leave sees a disconnect it can debounce.  Without VBUS on the nRF USB
+// connector the pull-up stays off and `poll_bus` retries.
+pub @tier(embedded)
+fn start(product: Str) [hw, time, mutate]
+    cdc_table = usbdev.descriptors()
+    usbdev.put_device(var cdc_table, usbdesc.device_desc(0x0200, usbdesc.USB_CLASS_MISC, 0x02, 0x01, 64, VID, PID, 0x0100, 1, 2, 3, 1))
+    usbdev.begin_config(var cdc_table, usbdesc.config_desc(0, 2, 1, 0, usbdesc.USB_CONFIG_ATTR_RESERVED, 50))
+    usbacm.put_function(var cdc_table, usbacm.default_config())
+    let _ = usbdev.end_config(var cdc_table)
+    usbdev.put_lang(var cdc_table, usbdesc.USB_LANG_EN_US)
+    let _ = usbdev.put_string(var cdc_table, "novo-lang")
+    let _ = usbdev.put_string(var cdc_table, product)
+    let _ = usbdev.put_string(var cdc_table, "0001")
+    cdc_dev = usbdev.device(var cdc_table)
+    cdc_acm = usbacm.acm(usbacm.default_config())
+    cdc_ctl.usb_connect()
+    if usbnrf.attached()
+        cdc_ctl.usb_disconnect()
+        hal.timer.delay_ms(100)
+        cdc_ctl.usb_connect()
+
+// One round of the device's loop: the controller's next event and the function's class requests.
+@tier(embedded)
+fn pump() [hw, mutate]
+    let what = usbdev.poll(cdc_ctl, var cdc_dev, var cdc_table)
+    let _ = usbacm.handle(cdc_ctl, var cdc_dev, var cdc_acm, what)
+
+// Connects when the cable arrives after the program started.
+@tier(embedded)
+fn reconnect() [hw, mutate]
+    if not usbnrf.attached()
+        cdc_ctl.usb_connect()
+
+// Sends the queued bytes as one packet.
+@tier(embedded)
+fn flush() [hw, mutate]
+    let n = cdc_tx.len()
+    if n == 0
+        return
+    var sent = false
+    for _r in 0..FLUSH_POLLS
+        pump()
+        if usbacm.write(cdc_ctl, var cdc_acm, var cdc_tx, n)
+            sent = true
+            break
+        hal.watchdog.feed()
+    if not sent
+        cdc_dropped = cdc_dropped + 1
+    cdc_tx.clear()
+
+// Packets dropped because the host did not take the one before.
+pub @tier(embedded)
+fn dropped() -> Int [mutate]
+    cdc_dropped
+
+// The CDC port as an SMP serial line.
+pub @value
+struct CdcPort
+    id: Int
+
+impl SmpPort[hw, mutate] for CdcPort
+    @tier(embedded)
+    fn take_byte(self) -> Int [hw, mutate]
+        if cdc_rx_at >= cdc_rx_len
+            pump()
+            reconnect()
+            cdc_rx_at = 0
+            cdc_rx_len = 0
+            let n = usbacm.read(cdc_ctl, var cdc_acm, var cdc_rx)
+            if n <= 0
+                return 0 - 1
+            cdc_rx_len = n
+        let b = cdc_rx[cdc_rx_at] as Int
+        cdc_rx_at = cdc_rx_at + 1
+        b
+
+    @tier(embedded)
+    fn put_byte(self, b: Int) [hw, mutate]
+        let _ = cdc_tx.push((b & 0xFF) as u8)
+        if cdc_tx.len() >= 64 or b == 10
+            flush()

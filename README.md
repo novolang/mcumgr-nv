@@ -97,8 +97,34 @@ program for the two boards.  `examples/nrf52840_device.nv` is the program for
 the nRF52840-DK over the board's serial port (built with `--hci-uart=physical`,
 the virtual COM port of the debug probe), with the file group over a novofs
 volume in the data region and the region as image 1; `novo update --serial`
-reaches it.  The same session on a host, over slots in RAM
-and a TCP port, is `examples/host_server.nv`.
+reaches it.  `examples/nrf52840_external/` is the same program with the
+data region on the MX25R6435F beside the chip: a project of its own whose
+`[flash]` table puts `data` on the part (the table form is on [the
+manifest page](https://novo-lang.org/docs/manifest#flash-external)), and
+whose `src/main.nv` is a copy of `nrf52840_device.nv` with two comments changed; nothing in the program
+names the part, because `nvfs.region_flash()` answers the device the table
+names.  Built from its folder, the program is 4,520 bytes of flash and 256
+bytes of RAM larger than the internal one.  `examples/nrf52840_staged/` is the
+same program for the staged layout: a project whose `[flash]` table gives
+slot A every page of the chip's flash above the bootloader and stages the
+update, and the backup of slot A, on the MX25R6435F (the table is on [the
+manifest page](https://novo-lang.org/docs/manifest#flash-staged)).  What the
+program calls slot B is the staged range: the toolchain gives
+`bsp.board.flash_slot_b_start()` the address the chip maps the part at, so the
+slot writer, `list` and `image test` work on it as they do on a slot in the
+chip, and the program's one addition is a call of `hal.boot.unit_bytes` on that
+address in `main`, which starts the part before the core reads it.  The
+bootloader for it is `staged/staged.nv` of novoboot.  `examples/nrf52840_usb/`
+is that program with the serial line on the chip's own USB port: the nRF USB
+connector (J3) presents a CDC-ACM function through the `usbnrf` driver of
+[usb-nv](https://novo-lang.org/packages/usb-nv), the host binds it as
+`/dev/ttyACMn`, and `novo update --serial /dev/ttyACMn` talks to it with the
+debug probe's serial port left free for flashing and logs.  Its port, `src/cdcport.nv`, is a
+`SmpPort` of two functions over the device's loop; a CDC data endpoint's
+packet is 64 bytes, the line framing puts the pieces of a longer write
+together, and the port has no limit of the kind the probe's has.  Delete the
+`[flash]` block of its manifest for the board's own A/B table.  The same session on a
+host, over slots in RAM and a TCP port, is `examples/host_server.nv`.
 
 A request and its response, as the bytes of the packet before the framing:
 

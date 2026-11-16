@@ -1,0 +1,173 @@
+// nrf52840_staged: examples/nrf52840_device.nv, with this comment and the paragraphs on the slot and the data region changed, in a project whose [flash] table (../novo.toml) stages the update on the MX25R6435F.
+//
+//   novo build --target=nrf52840-dk --hci-uart=physical --role=application src/main.nv      (from this folder)
+//
+// The table is the staged layout of docs/embedded/bootloader.md: slot A is every page of the chip's flash above the bootloader and the status region (956 KB), and the update is not written beside it but into the first 956 KB of the external flash.  What this program calls slot B is that range: the toolchain gives `bsp.board.flash_slot_b_start()` the address the chip maps the part at, and `hal.boot` writes the part by the driver the board names.  The bootloader of orbit/novoboot (`src/staged.nv`) copies the update into slot A at the reset after `image test`, after copying slot A to the backup, and starts it on trial; an image that is reset before it confirms itself is copied back from the backup.  The part is started by the first call of `hal.boot.unit_bytes` on an address of its window, which `main` makes before the client can ask for the image list.
+//
+// The board has a [flash] table, so `--role=application` links the program into slot A after the image header and writes
+// `main.img`.  An update arrives as a NOVB image built for this board, or as the package around one (smppack.nv), is written into slot B (the
+// staged range, 4 KB pages, 978,944 bytes less the header), and is marked pending by `image test`.  The next reset runs the bootloader's staged
+// rule: slot A is copied to the backup, the staged image is copied into slot A and starts on trial under the watchdog.  This program feeds
+// the watchdog for as long as it runs and leaves the confirmation to the client, `image confirm`; an image that is reset before it is
+// confirmed is reverted.
+//
+// The wire is the board's serial port: with `--hci-uart=physical` the console, `hal.uart`, is the UARTE of the pins the board's `board`
+// block names (P0.06 and P0.08), which the DK's debug probe carries to a virtual COM port of the host (`/dev/ttyACM*`, 115200 baud).  The
+// text of the framing (smpserial.nv) shares it with the log lines, which the framing's readers ignore.  A client such as `novo update
+// --serial` reaches the program there.
+//
+// The data region is the table's: 256 KB of the MX25R6435F, 64 blocks of 4,096 bytes, 4 MB into the part.  The volume is mounted at
+// start-up, formatted when the region holds no filesystem, and served as the file group; the region is also image 1 of the image group: a
+// client that uploads the file `novofs-tools mk --target=nrf52840-dk` wrote replaces the whole volume (`BoardData` lets the volume go
+// before the first erase and mounts it again after the last write).
+
+use bootdev
+use smpserial
+use smpstate
+use smpsess
+use smpos
+use smpfs
+use smpboot
+use smpdata
+use smpnvfs
+use smphdr
+use smphdr.{ Span }
+use nvfs
+use nvfs.{ Volume, RegionFlash }
+
+var sess = smpstate.session()
+
+// The volume of the data region, None while it is let go for a data image.
+var vol: ?Volume<RegionFlash> = None
+
+// Mounts the volume of the data region, formatting it when the region holds no filesystem.
+@tier(embedded)
+fn mount_volume() [hw, mutate]
+    system
+        vol = Some(nvfs.mount_with(nvfs.region_flash(), nvfs.default_config(), true))
+
+// The board's console as a port.
+@value
+struct Console
+    id: Int
+
+impl SmpPort[hw] for Console
+    @tier(embedded)
+    fn take_byte(self) -> Int [hw]
+        hal.uart.try_read_byte()
+
+    @tier(embedded)
+    fn put_byte(self, b: Int) [hw]
+        hal.uart.write_byte(b)
+
+// The OS group on a Cortex-M: a reset request resets the core.
+@value
+struct BoardOs
+    id: Int
+
+impl OsInfo[hw] for BoardOs
+    @tier(embedded)
+    fn reset(self) [hw]
+        hw.dsb()
+        hw.mmio_write(0xE000ED0C, 32, 0x05FA0004)
+        while true
+            hw.dsb()
+
+    @tier(embedded)
+    fn bootloader(self) -> Str [hw]
+        "novoboot"
+
+// The file group over the volume.
+@value
+struct BoardFiles
+    id: Int
+
+impl FileStore[hw, mutate] for BoardFiles
+    @tier(embedded)
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [hw, mutate]
+        match vol
+            Some(v) => smpnvfs.size(v, var b, name)
+            None => 0 - 1
+
+    @tier(embedded)
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [hw, mutate]
+        match vol
+            Some(v) => smpnvfs.read(v, var b, name, off, n, var out)
+            None => ENOENT
+
+    @tier(embedded)
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [hw, mutate]
+        match vol
+            Some(v) => smpnvfs.write(v, var b, name, off, total, data)
+            None => EBUSY
+
+// The data region as image 1: the volume is let go before the first erase and mounted again after the last write.
+@value
+struct BoardData
+    id: Int
+
+impl DataStore[hw, mutate] for BoardData
+    @tier(embedded)
+    fn block_bytes(self) -> Int [hw, mutate]
+        nvfs.region_flash().block_size()
+
+    @tier(embedded)
+    fn block_count(self) -> Int [hw, mutate]
+        nvfs.region_flash().block_count()
+
+    @tier(embedded)
+    fn page_bytes(self) -> Int [hw, mutate]
+        nvfs.region_flash().prog_size()
+
+    @tier(embedded)
+    fn unmount(self) -> Bool [hw, mutate]
+        smpnvfs.hold(true)
+        match vol
+            Some(v) =>
+                let _ = v.unmount()
+            None => ()
+        vol = None
+        true
+
+    @tier(embedded)
+    fn remount(self) [hw, mutate]
+        mount_volume()
+        smpnvfs.hold(false)
+
+    @tier(embedded)
+    fn erase(self, block: Int) -> Bool [hw, mutate]
+        nvfs.region_flash().erase(block)
+
+    @tier(embedded)
+    fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [hw, mutate]
+        var piece: nvfs.Buf = Vec.new()
+        for i in 0..n
+            let _ = piece.push(buf[from + i])
+        nvfs.region_flash().prog(block, off, var piece)
+
+// The steady state: bytes in from the console, answers out, the watchdog fed.  The loop is not `@no_alloc`: a data image mounts the volume
+// again, and a volume is one allocation in the arena (the other device programs of this folder serve no data region and check their loop).
+@tier(embedded)
+fn serve(img: BoardStore, port: Console) [hw, mutate]
+    while true
+        hal.watchdog.feed()
+        let b = port.take_byte()
+        if b >= 0
+            let _ = smpsess.feed_with(img, BoardOs { id: 0 }, BoardFiles { id: 0 }, BoardData { id: 0 }, port, var sess, b)
+
+@tier(embedded)
+fn main() [hw, mutate]
+    bsp.board.init()
+    // Starts the external flash: the core reads the staged slot through the window the chip maps it at, and only after this call.
+    let _ = hal.boot.unit_bytes(bsp.board.flash_slot_b_start())
+    smpboot.set_policy(bsp.board.flash_header_bytes(), bsp.board.flash_chip_id(),
+                       bsp.board.flash_board_id(), bsp.board.flash_signing_required())
+    let slots = bootdev.slots(bsp.board.flash_slot_a_start(), bsp.board.flash_slot_a_bytes(),
+                              bsp.board.flash_slot_b_start(), bsp.board.flash_slot_b_bytes())
+    let img = BoardStore { dev: slots }
+    mount_volume()
+    // The serial port is started at the rate the client opens it at; until `hal.uart.init` has run the transmitter waits for ever.  The
+    // log line below goes to the debug probe's RTT channel, as the console's writes do under `--hci-uart=physical`.
+    hal.uart.init(115200)
+    hal.uart.write("mcumgr-nv: ready\n")
+    serve(img, Console { id: 0 })

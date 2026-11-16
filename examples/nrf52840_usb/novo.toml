@@ -1,0 +1,32 @@
+[package]
+name        = "nrf52840-usb"
+version     = "0.1.0"
+description = "The SMP server of ../nrf52840_staged on the nRF52840-DK, over the CDC-ACM port the chip's own USB device presents (usb-nv's usbnrf) in place of the debug probe's serial port: the same program and the same [flash] table that stages the update on the MX25R6435F."
+license     = "Apache-2.0"
+stability   = "experimental"
+main        = "src/main.nv"
+
+# The staged layout of the DK (orbit/bsp/nordic/nrf52/nrf52840-dk/tests/staged_slot/novo.toml): slot A is the 239 pages above the bootloader and the status
+# region, 956 KB in place of the 115 pages (460 KB) of the board's own table; the update is staged in the first 956 KB of the MX25R6435F, the backup of
+# slot A is the 956 KB after the first megabyte, and the data region is the 256 KB at 4 MB.  Build the program from this folder:
+#
+#   novo build --target=nrf52840-dk --role=application src/main.nv
+#
+# and the bootloader from a copy of orbit/novoboot whose manifest has this table, with the program src/staged.nv.
+[flash]
+bootloader  = [0x00000, 0x10000]
+status      = [0x10000, 0x1000]
+slot_a      = [0x11000, 0xEF000]
+staged      = { device = "mx25r6435f", start = 0x000000, bytes = 0xEF000 }
+backup      = { device = "mx25r6435f", start = 0x100000, bytes = 0xEF000 }
+data        = { device = "mx25r6435f", start = 0x400000, bytes = 0x40000 }
+erase_units = [[0x1000, 256]]
+signing     = "optional"
+
+[dependencies]
+mcumgr-nv = { path = "../.." }
+novoboot  = "^0.2.1"
+novofs    = "^0.3.2"
+# usb-nv's driver for the nRF52840's USBD (usbnrf) is in the repository checkout of novo-lang, beside the satellites' folder, until usb-nv 0.1.1
+# publishes with it; the version requirement then replaces the path.
+usb-nv    = { path = "../../../../novo/orbit/usb-nv" }

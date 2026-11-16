@@ -1,0 +1,152 @@
+// nrf52840_usb: examples/nrf52840_staged, with the SMP serial line on the chip's own USB port in place of the debug probe's serial port.
+//
+//   novo build --target=nrf52840-dk --role=application src/main.nv      (from this folder; the log goes to RTT)
+//
+// The wire is the CDC-ACM port the nRF52840's USBD presents on the nRF USB connector (J3, the short edge of the DK): the host binds it as
+// /dev/ttyACMn (`/dev/serial/by-id/usb-novo-lang_nRF52840_SMP_0001-if00`), and `novo update --serial /dev/ttyACMn` talks to it.  The
+// J-Link's serial port carries nothing: it keeps flashing and RTT, whose 64-byte packet limit with the probe's mass-storage function on
+// does not apply here (a CDC data endpoint's packet is 64 bytes, and the line framing puts the pieces together).  `cdcport.nv` is the
+// port; `usbnrf` is usb-nv's driver for the USBD.
+//
+// Everything else is nrf52840_staged's: the manifest's [flash] table stages the update on the MX25R6435F (slot B and the backup of slot A
+// are ranges of the external flash, the bootloader of orbit/novoboot's `staged/staged.nv` copies the staged image into slot A at the reset
+// after `image test` and starts it on trial), the data region is 256 KB of the part served as the file group and as image 1, and the loop
+// feeds the watchdog.  Delete the manifest's [flash] block to build the same program for the board's own table, slot A and slot B of 460 KB
+// in the chip's flash, with the bootloader of the A/B layout: the program asks the toolchain for the slots and does not know which.
+
+use bootdev
+use smpserial
+use cdcport
+use smpstate
+use smpsess
+use smpos
+use smpfs
+use smpboot
+use smpdata
+use smpnvfs
+use smphdr
+use smphdr.{ Span }
+use nvfs
+use nvfs.{ Volume, RegionFlash }
+
+var sess = smpstate.session()
+
+// The volume of the data region, None while it is let go for a data image.
+var vol: ?Volume<RegionFlash> = None
+
+// Mounts the volume of the data region, formatting it when the region holds no filesystem.
+@tier(embedded)
+fn mount_volume() [hw, mutate]
+    system
+        vol = Some(nvfs.mount_with(nvfs.region_flash(), nvfs.default_config(), true))
+
+// The OS group on a Cortex-M: a reset request resets the core.
+@value
+struct BoardOs
+    id: Int
+
+impl OsInfo[hw] for BoardOs
+    @tier(embedded)
+    fn reset(self) [hw]
+        hw.dsb()
+        hw.mmio_write(0xE000ED0C, 32, 0x05FA0004)
+        while true
+            hw.dsb()
+
+    @tier(embedded)
+    fn bootloader(self) -> Str [hw]
+        "novoboot"
+
+// The file group over the volume.
+@value
+struct BoardFiles
+    id: Int
+
+impl FileStore[hw, mutate] for BoardFiles
+    @tier(embedded)
+    fn file_len(self, var b: SmpBuf, name: Span) -> Int [hw, mutate]
+        match vol
+            Some(v) => smpnvfs.size(v, var b, name)
+            None => 0 - 1
+
+    @tier(embedded)
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [hw, mutate]
+        match vol
+            Some(v) => smpnvfs.read(v, var b, name, off, n, var out)
+            None => ENOENT
+
+    @tier(embedded)
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [hw, mutate]
+        match vol
+            Some(v) => smpnvfs.write(v, var b, name, off, total, data)
+            None => EBUSY
+
+// The data region as image 1: the volume is let go before the first erase and mounted again after the last write.
+@value
+struct BoardData
+    id: Int
+
+impl DataStore[hw, mutate] for BoardData
+    @tier(embedded)
+    fn block_bytes(self) -> Int [hw, mutate]
+        nvfs.region_flash().block_size()
+
+    @tier(embedded)
+    fn block_count(self) -> Int [hw, mutate]
+        nvfs.region_flash().block_count()
+
+    @tier(embedded)
+    fn page_bytes(self) -> Int [hw, mutate]
+        nvfs.region_flash().prog_size()
+
+    @tier(embedded)
+    fn unmount(self) -> Bool [hw, mutate]
+        smpnvfs.hold(true)
+        match vol
+            Some(v) =>
+                let _ = v.unmount()
+            None => ()
+        vol = None
+        true
+
+    @tier(embedded)
+    fn remount(self) [hw, mutate]
+        mount_volume()
+        smpnvfs.hold(false)
+
+    @tier(embedded)
+    fn erase(self, block: Int) -> Bool [hw, mutate]
+        nvfs.region_flash().erase(block)
+
+    @tier(embedded)
+    fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [hw, mutate]
+        var piece: nvfs.Buf = Vec.new()
+        for i in 0..n
+            let _ = piece.push(buf[from + i])
+        nvfs.region_flash().prog(block, off, var piece)
+
+// The steady state: bytes in from the console, answers out, the watchdog fed.  The loop is not `@no_alloc`: a data image mounts the volume
+// again, and a volume is one allocation in the arena (the other device programs of this folder serve no data region and check their loop).
+@tier(embedded)
+fn serve(img: BoardStore, port: CdcPort) [hw, mutate]
+    while true
+        hal.watchdog.feed()
+        let b = port.take_byte()
+        if b >= 0
+            let _ = smpsess.feed_with(img, BoardOs { id: 0 }, BoardFiles { id: 0 }, BoardData { id: 0 }, port, var sess, b)
+
+@tier(embedded)
+fn main() [hw, time, mutate]
+    bsp.board.init()
+    // Starts the external flash: the core reads the staged slot through the window the chip maps it at, and only after this call.
+    let _ = hal.boot.unit_bytes(bsp.board.flash_slot_b_start())
+    smpboot.set_policy(bsp.board.flash_header_bytes(), bsp.board.flash_chip_id(),
+                       bsp.board.flash_board_id(), bsp.board.flash_signing_required())
+    let slots = bootdev.slots(bsp.board.flash_slot_a_start(), bsp.board.flash_slot_a_bytes(),
+                              bsp.board.flash_slot_b_start(), bsp.board.flash_slot_b_bytes())
+    let img = BoardStore { dev: slots }
+    mount_volume()
+    // The USB port enumerates while the loop below runs; the log line goes to the debug probe's RTT channel.
+    cdcport.start("nRF52840 SMP")
+    hal.uart.write("mcumgr-nv: ready on the USB port\n")
+    serve(img, CdcPort { id: 0 })
