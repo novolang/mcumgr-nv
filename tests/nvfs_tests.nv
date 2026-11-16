@@ -152,8 +152,19 @@ fn test_a_file_cut_short_or_too_large_leaves_the_volume_as_it_was() [io, mutate]
     let t3 = call(c)
     test.assert_eq(smpreq.rc_of(var s.tx), EMSGSIZE)
     test.assert(same(held("/keep"), keep))
-    test.assert_eq(upload("/full", data(mcumgr_nv.CONFIG.MAX_FILE_BYTES, 4), 200), 0)
-    test.assert_eq(vol.file_size("/full"), mcumgr_nv.CONFIG.MAX_FILE_BYTES)
+
+    // The volume of these suites is 32 KiB (smpflash.nv): a file of max_file_bytes is written to it while the key is at most
+    // 16 KiB.  Above that the whole file is gathered and its write meets a full volume, which the file group answers with
+    // ENOMEM and leaves the volume as it was.
+    test.case("a file of max_file_bytes is gathered whole, and written when the volume has room for it")
+    let full = data(mcumgr_nv.CONFIG.MAX_FILE_BYTES, 4)
+    if mcumgr_nv.CONFIG.MAX_FILE_BYTES <= 16384
+        test.assert_eq(upload("/full", full, 200), 0)
+        test.assert_eq(vol.file_size("/full"), mcumgr_nv.CONFIG.MAX_FILE_BYTES)
+    else
+        test.assert_eq(upload("/full", full, 200), ENOMEM)
+        test.assert(vol.file_size("/full") < 0)
+        test.assert(same(held("/keep"), keep))
 
     test.case("a path of 65 bytes is too long")
     var long = ""
@@ -237,9 +248,13 @@ fn test_the_codes_of_a_volume_that_refuses_are_the_codes_of_smp() [io, mutate]
     var big: SmpBuf = Vec.new()
     let ln = Span { at: 1, n: 5 }
     test.assert_eq(smpnvfs.read(vol, var s.rx, ln, 0, 700, var big), 0)
-    // The buffer holds 512 bytes: the read is made in two pieces and the second is cut at the buffer's end.
-    test.assert_eq(big.len(), 512)
-    test.assert_eq(big[511] as Int, (511 * 3 + 3) & 0xFF)
+    // The read is made in two pieces, 512 bytes and the rest, and the second is cut at the buffer's end: a buffer of
+    // 512 bytes holds the first piece only, a larger one the whole file.
+    var held_bytes = 700
+    if held_bytes > mcumgr_nv.CONFIG.SMP_BUF_BYTES
+        held_bytes = mcumgr_nv.CONFIG.SMP_BUF_BYTES
+    test.assert_eq(big.len(), held_bytes)
+    test.assert_eq(big[held_bytes - 1] as Int, ((held_bytes - 1) * 3 + 3) & 0xFF)
     var none: SmpBuf = Vec.new()
     var unknown = false
     for k in 0..40

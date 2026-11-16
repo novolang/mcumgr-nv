@@ -22,6 +22,10 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 - `examples/nrf52840_device.nv`: the nRF52840-DK over its serial port (`--hci-uart=physical`, the probe's virtual COM port, 115200 baud), with the
   image store, the file group over a novofs volume and the data region as image 1.  Its serve loop is not `@no_alloc`: a data image mounts the
   volume again, which allocates it in the arena.
+- The suites pass under the minimum and the maximum config of `novo config ci`, which a publish runs.  `tests/rd_tests.nv` reads the certificate back
+  in pieces of `chunk_bytes`, as a client does, where it took the 128 bytes in one response; `tests/nvfs_tests.nv` expects a file of
+  `max_file_bytes` to meet the 32 KiB volume of the suites as ENOMEM when the key is above 16 KiB, and a read longer than the buffer to be cut
+  at `smp_buf_bytes`.  The server is unchanged.
 - `tests/data_tests.nv` has 15 tests (the one that drove the client with a data image is `tests/volume_tests.nv` of smp-client-nv, and one test more feeds the framing and the file group to a session with a data region), `tests/edge_tests.nv` has 11 and
   `tests/client_tests.nv` is smp-client-nv's.
 

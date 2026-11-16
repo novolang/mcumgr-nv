@@ -164,15 +164,24 @@ fn test_a_certificate_is_written_and_read_back_as_sent() [io, mutate]
     test.assert_eq(status_len("/rd"), 128)
 
     test.case("a download gives the bytes sent, as the probe's write holds them")
-    let d = smpreq.fs_download(var s.rx, next_seq(), 0, "/rd", 0)
-    let t = call(d)
-    test.assert_eq(smpreq.rc_of(var s.tx), 0)
-    let data = smpcbor.find(var s.tx, SMP_HDR_BYTES, "data")
-    test.assert_eq(data.arg, 128)
+    // A response carries at most chunk_bytes of the file, so the certificate comes in one piece or in 128 / chunk_bytes.
+    var piece = 128
+    if piece > mcumgr_nv.CONFIG.CHUNK_BYTES
+        piece = mcumgr_nv.CONFIG.CHUNK_BYTES
+    var got = 0
     var same = true
-    for i in 0..128
-        if (s.tx[data.at + i] as Int) != (bytes.byte_at(cert(), i) ?? 0 - 1)
-            same = false
+    for _k in 0..128
+        if got < 128
+            let d = smpreq.fs_download(var s.rx, next_seq(), 0, "/rd", got)
+            let t = call(d)
+            test.assert_eq(smpreq.rc_of(var s.tx), 0)
+            let data = smpcbor.find(var s.tx, SMP_HDR_BYTES, "data")
+            test.assert_eq(data.arg, piece)
+            for i in 0..data.arg
+                if (s.tx[data.at + i] as Int) != (bytes.byte_at(cert(), got + i) ?? 0 - 1)
+                    same = false
+            got = got + data.arg
+    test.assert_eq(got, 128)
     test.assert(same)
 
     test.case("a download past the end is refused")
