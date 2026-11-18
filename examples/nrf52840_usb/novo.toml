@@ -27,6 +27,4 @@ signing     = "optional"
 mcumgr-nv = { path = "../.." }
 novoboot  = "^0.2.1"
 novofs    = "^0.3.2"
-# usb-nv's driver for the nRF52840's USBD (usbnrf) is in the repository checkout of novo-lang, beside the satellites' folder, until usb-nv 0.1.1
-# publishes with it; the version requirement then replaces the path.
-usb-nv    = { path = "../../../../novo/orbit/usb-nv" }
+usb-nv    = "^0.1.1"
