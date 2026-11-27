@@ -46,11 +46,11 @@ fn start(product: Str) [hw, time, mutate]
     usbdev.put_device(var cdc_table, usbdesc.device_desc(0x0200, usbdesc.USB_CLASS_MISC, 0x02, 0x01, 64, VID, PID, 0x0100, 1, 2, 3, 1))
     usbdev.begin_config(var cdc_table, usbdesc.config_desc(0, 2, 1, 0, usbdesc.USB_CONFIG_ATTR_RESERVED, 50))
     usbacm.put_function(var cdc_table, usbacm.default_config())
-    let _ = usbdev.end_config(var cdc_table)
+    usbdev.end_config(var cdc_table)
     usbdev.put_lang(var cdc_table, usbdesc.USB_LANG_EN_US)
-    let _ = usbdev.put_string(var cdc_table, "novo-lang")
-    let _ = usbdev.put_string(var cdc_table, product)
-    let _ = usbdev.put_string(var cdc_table, "0001")
+    usbdev.put_string(var cdc_table, "novo-lang")
+    usbdev.put_string(var cdc_table, product)
+    usbdev.put_string(var cdc_table, "0001")
     cdc_dev = usbdev.device(var cdc_table)
     cdc_acm = usbacm.acm(usbacm.default_config())
     cdc_ctl.usb_connect()
@@ -116,6 +116,7 @@ impl SmpPort[hw, mutate] for CdcPort
 
     @tier(embedded)
     fn put_byte(self, b: Int) [hw, mutate]
+        // The buffer is flushed at 64 bytes, so it has room for this one.
         let _ = cdc_tx.push((b & 0xFF) as u8)
         if cdc_tx.len() >= 64 or b == 10
             flush()

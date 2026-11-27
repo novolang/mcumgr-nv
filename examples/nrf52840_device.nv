@@ -141,6 +141,7 @@ impl DataStore[hw, mutate] for BoardData
     fn program(self, block: Int, off: Int, var buf: ImgPage, from: Int, n: Int) -> Bool [hw, mutate]
         var piece: nvfs.Buf = Vec.new()
         for i in 0..n
+            // A page is at most the 512 bytes `nvfs.Buf` holds.
             let _ = piece.push(buf[from + i])
         nvfs.region_flash().prog(block, off, var piece)
 
@@ -152,7 +153,7 @@ fn serve(img: BoardStore, port: Console) [hw, mutate]
         hal.watchdog.feed()
         let b = port.take_byte()
         if b >= 0
-            let _ = smpsess.feed_with(img, BoardOs { id: 0 }, BoardFiles { id: 0 }, BoardData { id: 0 }, port, var sess, b)
+            smpsess.feed_with(img, BoardOs { id: 0 }, BoardFiles { id: 0 }, BoardData { id: 0 }, port, var sess, b)
 
 @tier(embedded)
 fn main() [hw, mutate]

@@ -71,6 +71,7 @@ impl SmpPort[mutate] for Line
         0 - 1
 
     fn put_byte(self, b: Int) [mutate]
+        // `send_out` empties `out` after each request, and a reply is far shorter than its 4096 bytes.
         let _ = out.push(b as u8)
 
 var sess = smpstate.session()
@@ -113,7 +114,7 @@ impl DataStore[mutate] for HostData
     fn unmount(self) -> Bool [mutate]
         if not smpflash.RamData { id: 0 }.unmount()
             return false
-        let _ = vol.unmount()
+        vol.unmount()
         true
 
     fn remount(self) [mutate]
@@ -246,9 +247,9 @@ fn serve(c: Sock, state: Str, volume: Str, verbose: Bool, garble: Int) [io, fs, 
                         if verbose
                             log_request()
                         if state != ""
-                            let _ = save(state)
+                            save(state)
                         if volume != ""
-                            let _ = save_volume(volume)
+                            save_volume(volume)
                         if bootram.is_off()
                             println("power cut after ${bootram.ops()} operations")
                             process.exit(0)

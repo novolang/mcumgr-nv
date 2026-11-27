@@ -5,7 +5,7 @@ All notable changes to mcumgr-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## Unreleased
+## 0.2.1 — 2026-11-27
 
 - `examples/nrf52840_external/`: the program of `examples/nrf52840_device.nv` as a project whose `[flash]` table puts the data region on the
   MX25R6435F beside the nRF52840 (`data = { device = "mx25r6435f", start = 0x400000, bytes = 0x40000 }`), for a toolchain that has the
@@ -18,6 +18,10 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 - `examples/nrf52840_usb/`: the staged program with its serial line on the chip's own USB port.  `src/cdcport.nv` implements `SmpPort` over a
   CDC-ACM function (usb-nv's `usbacm` over its `usbnrf` driver for the USBD), the host sees `/dev/ttyACMn` of 1209:0001 "nRF52840 SMP", and
   `novo update --serial /dev/ttyACMn` reaches it; the debug probe's serial port carries nothing.  No module of the package changes.
+- The README example and the programs of `examples/` call `smpsess.feed`, `smpsess.feed_with`, `hal.boot.unit_bytes` and the `usbdev`
+  descriptor functions without a binding.  The `let _ =` stays before the last call of a `match` arm or of a function with no return type,
+  and before a `push` that answers `Result<Unit, Full>`, each with a comment where the buffer has room for the byte.  No module of the
+  package changes.
 
 ## 0.2.0 — 2026-11-15
 

@@ -1,6 +1,6 @@
 [package]
 name        = "mcumgr-nv"
-version     = "0.2.0"
+version     = "0.2.1"
 description = "The server half of SMP, the Simple Management Protocol of MCUmgr, for a device with no heap allocator: the 8-byte header, flat CBOR maps read and written over cbor-nv's head codec, the image, OS and file groups as traits a device implements, the console framing of the serial transport, an image store over the novoboot slot writer, the file group over a mounted novofs volume and the data region as image 1, and a server for a host that speaks the same frames to a pty or a TCP socket.  The client is the package smp-client-nv."
 license     = "Apache-2.0"
 stability   = "experimental"

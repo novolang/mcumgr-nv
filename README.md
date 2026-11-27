@@ -89,7 +89,7 @@ fn main() [hw, mutate]
         hal.watchdog.feed()
         let b = port.take_byte()
         if b >= 0
-            let _ = smpsess.feed(img, BoardOs { id: 0 }, NoFiles { id: 0 }, port, var sess, b)
+            smpsess.feed(img, BoardOs { id: 0 }, NoFiles { id: 0 }, port, var sess, b)
 ```
 
 `examples/nrf52832_device.nv` and `examples/stm32f407_device.nv` are this

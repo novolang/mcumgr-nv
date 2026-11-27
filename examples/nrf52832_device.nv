@@ -68,7 +68,7 @@ fn serve(img: BoardStore, port: Console) [hw, mutate]
         hal.watchdog.feed()
         let b = port.take_byte()
         if b >= 0
-            let _ = smpsess.feed(img, BoardOs { id: 0 }, NoFiles { id: 0 }, port, var sess, b)
+            smpsess.feed(img, BoardOs { id: 0 }, NoFiles { id: 0 }, port, var sess, b)
 
 @tier(embedded)
 fn main() [hw, mutate]
