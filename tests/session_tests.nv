@@ -127,7 +127,7 @@ fn test_an_echo_is_answered_through_the_framing() [io, mutate]
 
     test.case("a text that fills the buffer comes back whole")
     var huge = ""
-    for _i in 0..(req.capacity() - 16)
+    for _i in 0..req.capacity() - 16
         huge = huge + "a"
     let n3 = smpreq.echo(var req, next_seq(), 0, huge)
     test.assert_eq(n3, req.capacity() - 2)

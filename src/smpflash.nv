@@ -12,14 +12,15 @@
 // `remount` gives it back.  The counts of both are kept for the tests.
 
 use nvfs
-use smphdr
 use smpstate
 use smpdata
 use smpnvfs
 
 // The geometry of the device.
 pub const RAM_UNIT = 512
+// The erase blocks of the device, each `RAM_UNIT` bytes.
 pub const RAM_BLOCKS = 64
+// The bytes of a page, the read size and the program size of the device.
 pub const RAM_PAGE = 16
 
 var cells: Vec[u8; 32768] = Vec.new()
@@ -88,6 +89,7 @@ pub fn fail_reads_after(k: Int) [mutate]
 pub fn unmount_count() -> Int [mutate]
     unmounts
 
+// How many times the data store's `remount` ran since the device was made.
 pub fn remount_count() -> Int [mutate]
     remounts
 
@@ -107,7 +109,7 @@ fn inside(block: Int, off: Int, len: Int) -> Bool
     block >= 0 and block < RAM_BLOCKS and off >= 0 and len >= 0 and len <= nvfs.BUF_CAP
         and off + len <= RAM_UNIT and off % RAM_PAGE == 0 and len % RAM_PAGE == 0
 
-impl nvfs.Flash[mutate] for RamBlocks
+impl Flash[mutate] for RamBlocks
     fn read_size(self) -> Int
         RAM_PAGE
 

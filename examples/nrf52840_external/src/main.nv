@@ -88,19 +88,21 @@ impl FileStore[hw, mutate] for BoardFiles
     fn file_len(self, var b: SmpBuf, name: Span) -> Int [hw, mutate]
         match vol
             Some(v) => smpnvfs.size(v, var b, name)
-            None => 0 - 1
+            None    => 0 - 1
 
     @tier(embedded)
-    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [hw, mutate]
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int,
+                 var out: SmpBuf) -> Int [hw, mutate]
         match vol
             Some(v) => smpnvfs.read(v, var b, name, off, n, var out)
-            None => ENOENT
+            None    => ENOENT
 
     @tier(embedded)
-    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [hw, mutate]
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int,
+                  data: Span) -> Int [hw, mutate]
         match vol
             Some(v) => smpnvfs.write(v, var b, name, off, total, data)
-            None => EBUSY
+            None    => EBUSY
 
 // The data region as image 1: the volume is let go before the first erase and mounted again after the last write.
 @value
@@ -126,7 +128,7 @@ impl DataStore[hw, mutate] for BoardData
         match vol
             Some(v) =>
                 let _ = v.unmount()
-            None => ()
+            None    => ()
         vol = None
         true
 

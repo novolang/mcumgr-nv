@@ -46,7 +46,7 @@ pub fn away() -> Bool [mutate]
 struct Gathered
     body: Vec[u8; mcumgr_nv.CONFIG.MAX_FILE_BYTES]
 
-impl nvfs.ByteSrc for Gathered
+impl ByteSrc for Gathered
     fn src_len(self) -> Int
         self.body.len()
 
@@ -58,74 +58,74 @@ impl nvfs.ByteSrc for Gathered
 @tier(embedded)
 fn ascii(b: Int) -> Str
     match b
-        32 => " "
-        33 => "!"
-        34 => "\""
-        35 => "#"
-        36 => "\$"
-        37 => "%"
-        38 => "&"
-        39 => "'"
-        40 => "("
-        41 => ")"
-        42 => "*"
-        43 => "+"
-        44 => ","
-        45 => "-"
-        46 => "."
-        47 => "/"
-        48 => "0"
-        49 => "1"
-        50 => "2"
-        51 => "3"
-        52 => "4"
-        53 => "5"
-        54 => "6"
-        55 => "7"
-        56 => "8"
-        57 => "9"
-        58 => ":"
-        59 => ";"
-        60 => "<"
-        61 => "="
-        62 => ">"
-        63 => "?"
-        64 => "@"
-        65 => "A"
-        66 => "B"
-        67 => "C"
-        68 => "D"
-        69 => "E"
-        70 => "F"
-        71 => "G"
-        72 => "H"
-        73 => "I"
-        74 => "J"
-        75 => "K"
-        76 => "L"
-        77 => "M"
-        78 => "N"
-        79 => "O"
-        80 => "P"
-        81 => "Q"
-        82 => "R"
-        83 => "S"
-        84 => "T"
-        85 => "U"
-        86 => "V"
-        87 => "W"
-        88 => "X"
-        89 => "Y"
-        90 => "Z"
-        91 => "["
-        92 => "\\"
-        93 => "]"
-        94 => "^"
-        95 => "_"
-        96 => "`"
-        97 => "a"
-        98 => "b"
-        99 => "c"
+        32  => " "
+        33  => "!"
+        34  => "\""
+        35  => "#"
+        36  => "\$"
+        37  => "%"
+        38  => "&"
+        39  => "'"
+        40  => "("
+        41  => ")"
+        42  => "*"
+        43  => "+"
+        44  => ","
+        45  => "-"
+        46  => "."
+        47  => "/"
+        48  => "0"
+        49  => "1"
+        50  => "2"
+        51  => "3"
+        52  => "4"
+        53  => "5"
+        54  => "6"
+        55  => "7"
+        56  => "8"
+        57  => "9"
+        58  => ":"
+        59  => ";"
+        60  => "<"
+        61  => "="
+        62  => ">"
+        63  => "?"
+        64  => "@"
+        65  => "A"
+        66  => "B"
+        67  => "C"
+        68  => "D"
+        69  => "E"
+        70  => "F"
+        71  => "G"
+        72  => "H"
+        73  => "I"
+        74  => "J"
+        75  => "K"
+        76  => "L"
+        77  => "M"
+        78  => "N"
+        79  => "O"
+        80  => "P"
+        81  => "Q"
+        82  => "R"
+        83  => "S"
+        84  => "T"
+        85  => "U"
+        86  => "V"
+        87  => "W"
+        88  => "X"
+        89  => "Y"
+        90  => "Z"
+        91  => "["
+        92  => "\\"
+        93  => "]"
+        94  => "^"
+        95  => "_"
+        96  => "`"
+        97  => "a"
+        98  => "b"
+        99  => "c"
         100 => "d"
         101 => "e"
         102 => "f"
@@ -154,7 +154,7 @@ fn ascii(b: Int) -> Str
         125 => "}"
         126 => "~"
         // cov: skip — `is_path` has refused every other byte before a path is spelled; the arm keeps the match whole
-        _ => ""
+        _   => ""
 
 // Whether every byte of the name, a span of the request, is printable ASCII, which is what `path_of` can spell.
 @tier(embedded)
@@ -188,13 +188,13 @@ fn is_gathered(var b: SmpBuf, nm: Span) -> Bool
 // The code of a volume's answer, in the terms of SMP.
 fn code_of(e: nvfs.FsError) -> Int
     match e
-        EOk => EOK
-        ENotFound => ENOENT
-        ENoSpace => ENOMEM
+        EOk          => EOK
+        ENotFound    => ENOENT
+        ENoSpace     => ENOMEM
         ENameTooLong => EINVAL
-        EIsDir => EINVAL
-        ENotDir => EINVAL
-        _ => EUNKNOWN
+        EIsDir       => EINVAL
+        ENotDir      => EINVAL
+        _            => EUNKNOWN
 
 // The length of the file `name` of the volume `vol`, -1 when there is none.
 pub fn size<V: FileSystem[e]>(vol: V, var b: SmpBuf, name: Span) -> Int [mutate, e]
@@ -204,7 +204,7 @@ pub fn size<V: FileSystem[e]>(vol: V, var b: SmpBuf, name: Span) -> Int [mutate,
 
 // Appends the `n` bytes at `off` of the file `name` to `out`.
 pub fn read<V: FileSystem[e]>(vol: V, var b: SmpBuf, name: Span, off: Int, n: Int,
-                               var out: SmpBuf) -> Int [mutate, e]
+                              var out: SmpBuf) -> Int [mutate, e]
     if volume_away or not is_path(var b, name)
         return ENOENT
     let p = path_of(var b, name)
@@ -234,7 +234,7 @@ pub fn read<V: FileSystem[e]>(vol: V, var b: SmpBuf, name: Span, off: Int, n: In
 // Takes the bytes of `data`, a span of `b`, as the piece at `off` of the upload of `name`, whose whole length is
 // `total` when `off` is 0, and writes the file to `vol` when the last piece has arrived.
 pub fn write<V: FileSystem[e]>(vol: V, var b: SmpBuf, name: Span, off: Int, total: Int,
-                                data: Span) -> Int [mutate, e]
+                               data: Span) -> Int [mutate, e]
     if volume_away
         return EBUSY
     if off == 0
@@ -269,8 +269,10 @@ impl FileStore[mutate, e] for NvfsFiles
     fn file_len(self, var b: SmpBuf, name: Span) -> Int [mutate, e]
         size(self.vol, var b, name)
 
-    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [mutate, e]
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int,
+                 var out: SmpBuf) -> Int [mutate, e]
         read(self.vol, var b, name, off, n, var out)
 
-    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [mutate, e]
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int,
+                  data: Span) -> Int [mutate, e]
         write(self.vol, var b, name, off, total, data)

@@ -1,0 +1,173 @@
+// release_tests: the two calls the other suites reach only through a session, made directly.
+//
+//   novo test tests/release_tests.nv
+//
+// `smpdata.release` ends a data upload that is in progress and mounts the volume again; a session calls it when a request
+// starts another kind of upload or erases the second slot.  `smpimg.upload_offset` writes the answer to an upload request
+// that is not taken: the offset the server expects next.  The device is smpflash.nv's data region and bootram.nv's slots,
+// as in data_tests.nv and queue_tests.nv.
+
+use std.test
+use std.bytes
+use bootram
+use hostimg
+use smphdr
+use smpcbor
+use smpstate
+use smpsess
+use smpboot
+use smpsim
+use smpdata
+use smpimg
+use smpnvfs
+use smpflash
+use smpreq
+use nvfs
+
+let CHIP  = 0x413
+let BOARD = 0x96A06A37
+let HB    = 256
+let TOTAL = 32768
+
+var s                      = smpstate.session()
+var ram                    = bootram.ram_slots(256, 64)
+var seq                    = 0
+var vol: Volume<RamBlocks> = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+
+fn fresh() [mutate]
+    ram = bootram.ram_slots(256, 64)
+    smpboot.set_policy(HB, CHIP, BOARD, 0)
+    s = smpstate.session()
+    seq = 0
+    vol = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+    smpnvfs.hold(false)
+
+fn next_seq() -> Int [mutate]
+    seq = (seq + 1) & 0xFF
+    seq
+
+// Answers the request of `n` bytes in the session's request buffer, with a data region and a volume on it.
+fn call(n: Int) -> Int [mutate]
+    smpsess.handle_with(smpboot.ram_store(ram),
+        smpsim.sim_os(ram),
+        NvfsFiles { vol: vol },
+        RamData { id: 0 },
+        var s,
+        n)
+
+// The bytes of a volume with one file, as `novofs-tools mk` writes an image of the data region: the volume is made on a
+// device of its own and unmounted, and the cells are the image.
+fn volume_image() -> Bytes [mutate]
+    let v = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
+    var file: [u8] = []
+    for i in 0..40
+        list.push(file, (i * 5 + 1) as u8)
+    test.assert(v.file_write("/f", file) == EOk)
+    let _ = v.unmount()
+    var out: [Int] = []
+    for i in 0..TOTAL
+        list.push(out, smpflash.peek(i))
+    bytes.from_byte_list(out)
+
+fn payload(n: Int, salt: Int) -> Bytes
+    var out: [Int] = []
+    for i in 0..n
+        list.push(out, (i * 7 + salt * 13 + (i >> 5)) & 0xFF)
+    bytes.from_byte_list(out)
+
+fn firmware(version: Int, n: Int, salt: Int) -> Bytes
+    hostimg.image(CHIP, BOARD, HB, version, salt, true, payload(n, salt))
+
+@test
+fn test_release_ends_a_data_upload_and_mounts_the_volume_again() [io, mutate]
+    let img = volume_image()
+    fresh()
+    let first = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, 0, 300, bytes.zeros(0), false)
+    let t = call(first)
+    test.assert(t > 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), 300)
+    test.assert_eq(smpflash.unmount_count(), 1)
+    test.assert_eq(smpflash.remount_count(), 0)
+    test.assert(smpnvfs.away())
+    test.assert(s.up.live)
+
+    test.case("the call gives the volume back and clears the upload")
+    smpdata.release(RamData { id: 0 }, var s)
+    test.assert_eq(smpflash.remount_count(), 1)
+    test.assert(not smpnvfs.away())
+    test.assert(not s.up.live)
+    test.assert_eq(s.up.target, 0)
+    test.assert_eq(s.up.next, 0)
+
+    test.case("a second call finds no upload in progress and leaves the volume alone")
+    smpdata.release(RamData { id: 0 }, var s)
+    test.assert_eq(smpflash.remount_count(), 1)
+    test.assert_eq(smpflash.unmount_count(), 1)
+
+    test.case("the piece that follows the first is no longer a data upload's: nothing is programmed and the volume stays")
+    let ops = smpflash.ops()
+    let next = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, 300, 100, bytes.zeros(0), false)
+    test.assert(call(next) > 0)
+    test.assert_eq(smpflash.ops(), ops)
+    test.assert_eq(s.up.target, 0)
+    test.assert_eq(smpflash.unmount_count(), 1)
+    test.assert(not smpnvfs.away())
+
+@test
+fn test_release_leaves_an_upload_of_the_firmware_alone() [io, mutate]
+    fresh()
+    let fw = firmware(0x01020003, 3000, 4)
+    let m = smpreq.image_upload(var s.rx, next_seq(), 0, fw, 0, 300, bytes.zeros(32), false)
+    let t = call(m)
+    test.assert(t > 0)
+    let at = s.up.next
+    test.assert(at > 0)
+
+    smpdata.release(RamData { id: 0 }, var s)
+    test.assert_eq(s.up.next, at)
+    test.assert_eq(s.up.total, bytes.len(fw))
+    test.assert_eq(smpflash.remount_count(), 0)
+    test.assert_eq(smpflash.unmount_count(), 0)
+
+@test
+fn test_upload_offset_answers_the_offset_the_server_expects_next() [io, mutate]
+    fresh()
+    let fw = firmware(0x01020003, 3000, 4)
+    let m = smpreq.image_upload(var s.rx, next_seq(), 0, fw, 0, 300, bytes.zeros(32), false)
+    let t = call(m)
+    test.assert(t > 0)
+    let at = s.up.next
+    test.assert(at > 0)
+
+    test.case("a request that is not taken is answered with the offset, and no match")
+    let again = smpreq.image_upload(var s.rx, next_seq(), 0, fw, 300, 40, bytes.zeros(32), false)
+    test.assert(again > 0)
+    let h = smphdr.hdr_read(var s.rx)
+    test.assert(h.ok)
+    let n = smpimg.upload_offset(var s, h)
+    test.assert(n > SMP_HDR_BYTES)
+    test.assert_eq(n, s.tx.len())
+    test.assert_eq(smpreq.rc_of(var s.tx), 0)
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), at)
+    test.assert(not smpcbor.bool_or(var s.tx, SMP_HDR_BYTES, "match", false))
+
+    test.case("the response answers the request: its sequence number, its group and its id")
+    let r = smphdr.hdr_read(var s.tx)
+    test.assert_eq(r.seq, h.seq)
+    test.assert_eq(r.group, h.group)
+    test.assert_eq(r.id, h.id)
+    test.assert_eq(r.len, n - SMP_HDR_BYTES)
+
+    test.case("an upload that is whole is answered with the offset and match")
+    fresh()
+    let small = firmware(0x01020003, 100, 4)
+    let all = smpreq.image_upload(var s.rx, next_seq(), 0, small, 0, bytes.len(small), bytes.zeros(32), false)
+    test.assert(call(all) > 0)
+    test.assert(smpcbor.bool_or(var s.tx, SMP_HDR_BYTES, "match", false))
+    let end = s.up.next
+    test.assert_eq(end, bytes.len(small))
+    let h2 = smphdr.hdr_read(var s.rx)
+    let n2 = smpimg.upload_offset(var s, h2)
+    test.assert(n2 > n)
+    test.assert(smpcbor.bool_or(var s.tx, SMP_HDR_BYTES, "match", false))
+    test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), end)

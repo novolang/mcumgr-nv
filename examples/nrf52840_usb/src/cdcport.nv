@@ -14,7 +14,6 @@
 // State is module-level and named apart from the program's: two modules' `var`s of one name are one variable.
 
 use usbdesc
-use usbcdc
 use usbdev
 use usbacm
 use usbnrf
@@ -27,15 +26,15 @@ const PID = 0x0001
 // The rounds of the loop `flush` makes before it drops a packet the host has not taken.
 const FLUSH_POLLS = 40000
 
-var cdc_ctl: UsbNrf = usbnrf.nrf_usbd()
+var cdc_ctl: UsbNrf           = usbnrf.nrf_usbd()
 var cdc_table: UsbDescriptors = usbdev.descriptors()
-var cdc_dev: UsbDevice = usbdev.device_with(64)
-var cdc_acm: UsbAcm = usbacm.acm(usbacm.default_config())
-var cdc_rx: Vec[u8; 64] = Vec.new()
-var cdc_tx: Vec[u8; 64] = Vec.new()
-var cdc_rx_at = 0
-var cdc_rx_len = 0
-var cdc_dropped = 0
+var cdc_dev: UsbDevice        = usbdev.device_with(64)
+var cdc_acm: UsbAcm           = usbacm.acm(usbacm.default_config())
+var cdc_rx: Vec[u8; 64]       = Vec.new()
+var cdc_tx: Vec[u8; 64]       = Vec.new()
+var cdc_rx_at                 = 0
+var cdc_rx_len                = 0
+var cdc_dropped               = 0
 
 // Lays out the descriptors, a composite device of one CDC-ACM function with three strings, and puts the device on the bus: the pull-up
 // is off for 100 ms first, so a host that saw an earlier image leave sees a disconnect it can debounce.  Without VBUS on the nRF USB
@@ -43,7 +42,8 @@ var cdc_dropped = 0
 pub @tier(embedded)
 fn start(product: Str) [hw, time, mutate]
     cdc_table = usbdev.descriptors()
-    usbdev.put_device(var cdc_table, usbdesc.device_desc(0x0200, usbdesc.USB_CLASS_MISC, 0x02, 0x01, 64, VID, PID, 0x0100, 1, 2, 3, 1))
+    usbdev.put_device(var cdc_table,
+        usbdesc.device_desc(0x0200, usbdesc.USB_CLASS_MISC, 0x02, 0x01, 64, VID, PID, 0x0100, 1, 2, 3, 1))
     usbdev.begin_config(var cdc_table, usbdesc.config_desc(0, 2, 1, 0, usbdesc.USB_CONFIG_ATTR_RESERVED, 50))
     usbacm.put_function(var cdc_table, usbacm.default_config())
     usbdev.end_config(var cdc_table)

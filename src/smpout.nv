@@ -38,7 +38,7 @@ pub @tier(embedded)
 fn front_len(var q: OutBuf) -> Int
     if q.len() < 2
         return 0
-    ((q[0] as Int) << 8) | (q[1] as Int)
+    (q[0] as Int << 8) | q[1] as Int
 
 // Byte `i` of the oldest response.
 pub @tier(embedded)

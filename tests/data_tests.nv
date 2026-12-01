@@ -29,8 +29,6 @@ use smpnvfs
 use smpflash
 use smpreq
 use smpserial
-use std.fs
-use std.process
 use nvfs
 use smpflash.{ RamBlocks }
 
@@ -38,11 +36,11 @@ let UNIT   = 512
 let BLOCKS = 64
 let TOTAL  = 32768
 
-var s   = smpstate.session()
-var ram = bootram.ram_slots(256, 64)
-var seq = 0
+var s                      = smpstate.session()
+var ram                    = bootram.ram_slots(256, 64)
+var seq                    = 0
 var vol: Volume<RamBlocks> = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
-var last_match = false
+var last_match             = false
 
 fn fresh() [mutate]
     ram = bootram.ram_slots(256, 64)
@@ -58,7 +56,12 @@ fn next_seq() -> Int [mutate]
     seq
 
 fn call(n: Int) -> Int [mutate]
-    smpsess.handle_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, n)
+    smpsess.handle_with(smpboot.ram_store(ram),
+        smpsim.sim_os(ram),
+        NvfsFiles { vol: vol },
+        RamData { id: 0 },
+        var s,
+        n)
 
 fn data(n: Int, salt: Int) -> Bytes
     var out: [Int] = []
@@ -351,7 +354,15 @@ fn test_a_request_out_of_order_is_answered_with_the_offset_expected() [io, mutat
             let q = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, img, at, 300, bytes.zeros(0), false)
             let tq = call(q)
             at = smpreq.uint_of(var s.tx, "off", at)
-    let over = smpreq.image_upload_to(var s.rx, next_seq(), 0, 1, bytes.concat([img, data(300, 1)]), at, TOTAL - at + 100, bytes.zeros(0), false)
+    let over = smpreq.image_upload_to(var s.rx,
+        next_seq(),
+        0,
+        1,
+        bytes.concat([img, data(300, 1)]),
+        at,
+        TOTAL - at + 100,
+        bytes.zeros(0),
+        false)
     let t4 = call(over)
     test.assert_eq(smpreq.uint_of(var s.tx, "off", 0 - 1), at)
 
@@ -761,22 +772,37 @@ fn test_a_session_with_a_data_region_answers_the_other_groups_and_refuses_what_i
     let t2 = call(g)
     test.assert_eq(smpreq.rc_of(var s.tx), ENOTSUP)
     let f = smpreq.echo(var s.rx, next_seq(), 0, "ping")
-    let t3 = smpsess.handle_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, f - 1)
+    let t3 = smpsess.handle_with(smpboot.ram_store(ram),
+        smpsim.sim_os(ram),
+        NvfsFiles { vol: vol },
+        RamData { id: 0 },
+        var s,
+        f - 1)
     test.assert_eq(smpreq.rc_of(var s.tx), EINVAL)
 
     test.case("the answer is queued behind the ones that wait, and a request that is not an upload is refused meanwhile")
     s.out.clear()
     let a = smpreq.echo(var s.rx, next_seq(), 0, "one")
-    let q1 = smpsess.answer_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, a)
+    let q1 = smpsess.answer_with(smpboot.ram_store(ram),
+        smpsim.sim_os(ram),
+        NvfsFiles { vol: vol },
+        RamData { id: 0 },
+        var s,
+        a)
     test.assert(q1 > 0)
     let b = smpreq.echo(var s.rx, next_seq(), 0, "two")
-    let q2 = smpsess.answer_with(smpboot.ram_store(ram), smpsim.sim_os(ram), NvfsFiles { vol: vol }, RamData { id: 0 }, var s, b)
+    let q2 = smpsess.answer_with(smpboot.ram_store(ram),
+        smpsim.sim_os(ram),
+        NvfsFiles { vol: vol },
+        RamData { id: 0 },
+        var s,
+        b)
     test.assert(q2 > 0)
     test.assert_eq(smpreq.rc_of(var s.tx), EBUSY)
 
 // ── The file group and the framed feed of a device that has a data region ─────────────────────────
 
-var sent: [Int] = []
+var sent: [Int]  = []
 var heard: [Int] = []
 
 @value

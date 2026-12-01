@@ -35,7 +35,6 @@
 use smphdr
 use smphdr.{ Span }
 use smpfs
-use bootimg
 use rdcert
 
 // The one entry.
@@ -71,7 +70,7 @@ fn word<U: RdUnit[e]>(u: U, off: Int) -> Int [e]
 
 // The word at `off` of the gathered bytes.
 fn gathered_word(off: Int) -> Int
-    (gather[off] as Int) | ((gather[off + 1] as Int) << 8) | ((gather[off + 2] as Int) << 16) | ((gather[off + 3] as Int) << 24)
+    gather[off] as Int | (gather[off + 1] as Int << 8) | (gather[off + 2] as Int << 16) | (gather[off + 3] as Int << 24)
 
 // Whether the unit holds a certificate: its first word is not the erased one.
 fn held<U: RdUnit[e]>(u: U) -> Bool [e]
@@ -122,7 +121,8 @@ impl DeviceFiles[mutate, e] for RdFile
             let _ = out.push(self.unit.unit_byte(off + i) as u8)
         EOK
 
-    fn dev_write(self, entry: Int, var b: SmpBuf, off: Int, total: Int, data: Span) -> Int [mutate, e]
+    fn dev_write(self, entry: Int, var b: SmpBuf, off: Int, total: Int,
+                 data: Span) -> Int [mutate, e]
         if off == 0
             if total > rdcert.RD_HEAD_BYTES
                 return EMSGSIZE

@@ -5,6 +5,18 @@ All notable changes to mcumgr-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.2.2 — 2026-12-02
+
+### Changed
+
+- The sources are what `novo fmt` prints: 21 files of `src/`, `tests/` and the programs of `examples/` change in layout only.  No signature, effect row or answer changes.  A device image differs from the one of 0.2.1 by at most 16 bytes, the source positions the compiler writes into its checks, which move with the lines.
+- The `use` lines that named a module the file never reads are gone from the `src/` modules `smpflash` and `smprd`, from the programs `examples/nrf52840_usb/src/{cdcport,main}.nv` and from three suites.
+- The public constants `smpdata.HEAD_BLOCK_SIZE`, `HEAD_BLOCK_COUNT` and `HEAD_RECORD_START` and `smpflash.RAM_BLOCKS`, `RAM_PAGE` and the function `smpflash.remount_count` carry a doc comment, which `APIDOC.md` lists.  `APIDOC.md` is generated again, and lists `smprd`.
+
+### Added
+
+- `tests/release_tests.nv`, three cases: `smpdata.release` ends a data upload in progress and gives the volume back, leaves an upload of the firmware alone and does nothing when no data upload is in progress; `smpimg.upload_offset` answers the offset the server expects next, with `match` once the image is whole.  Every public function of the package is named by a test.
+
 ## 0.2.1 — 2026-11-27
 
 - `examples/nrf52840_external/`: the program of `examples/nrf52840_device.nv` as a project whose `[flash]` table puts the data region on the

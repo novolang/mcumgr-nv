@@ -17,16 +17,15 @@ use smpstate
 use smpsess
 use smpboot
 use smpsim
-use smpfs
 use smpnvfs
 use smpflash
 use smpreq
 use nvfs
 use smpflash.{ RamBlocks }
 
-var s   = smpstate.session()
-var ram = bootram.ram_slots(256, 64)
-var seq = 0
+var s                      = smpstate.session()
+var ram                    = bootram.ram_slots(256, 64)
+var seq                    = 0
 var vol: Volume<RamBlocks> = nvfs.mount_with(smpflash.ram_blocks(), nvfs.default_config(), true)
 
 fn fresh() [mutate]

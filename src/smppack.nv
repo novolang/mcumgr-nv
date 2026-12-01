@@ -43,8 +43,8 @@ fn put_le(var out: [Int], v: Int, n: Int)
 
 // The package of the NOVB image `img`.  An `img` shorter than a NOVB header
 // is wrapped with zero fields.
-@tier(app)
-pub fn wrap(img: Bytes) -> Bytes
+pub @tier(app)
+fn wrap(img: Bytes) -> Bytes
     var out: [Int] = []
     put_le(var out, 0x96F3B83D, 4)
     put_le(var out, 0, 4)
@@ -71,13 +71,13 @@ pub fn wrap(img: Bytes) -> Bytes
     head + img + bytes.from_byte_list(tail)
 
 // Whether `file` begins with the MCUboot magic.
-@tier(app)
-pub fn is_package(file: Bytes) -> Bool
+pub @tier(app)
+fn is_package(file: Bytes) -> Bool
     le(file, 0, 4) == 0x96F3B83D
 
 // The NOVB image inside a package, else `file` itself.
-@tier(app)
-pub fn unwrap(file: Bytes) -> Bytes
+pub @tier(app)
+fn unwrap(file: Bytes) -> Bytes
     if not is_package(file)
         return bytes.clone(file)
     let size = le(file, 8, 2)

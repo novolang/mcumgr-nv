@@ -284,13 +284,15 @@ impl FileStore[mutate, d, f] for Devices
             return self.dev.dev_len(en)
         self.files.file_len(var b, name)
 
-    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int, var out: SmpBuf) -> Int [mutate, d, f]
+    fn file_read(self, var b: SmpBuf, name: Span, off: Int, n: Int,
+                 var out: SmpBuf) -> Int [mutate, d, f]
         let en = self.dev.dev_entry(var b, name)
         if en > 0
             return self.dev.dev_read(en, off, n, var out)
         self.files.file_read(var b, name, off, n, var out)
 
-    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int, data: Span) -> Int [mutate, d, f]
+    fn file_write(self, var b: SmpBuf, name: Span, off: Int, total: Int,
+                  data: Span) -> Int [mutate, d, f]
         let en = self.dev.dev_entry(var b, name)
         if en > 0
             return self.dev.dev_write(en, var b, off, total, data)

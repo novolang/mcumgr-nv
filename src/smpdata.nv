@@ -57,10 +57,14 @@ const SECOND_BYTES = 64
 const TAIL_AT = 192
 const TAIL_BYTES = 256
 
-// The reasons `check_head` gives, as bits of its answer.
+// The reasons `check_head` gives, as bits of its answer.  The head holds no superblock record.
 pub const HEAD_NO_SUPERBLOCK = 1
+// The superblock record's block size is not the device's.
 pub const HEAD_BLOCK_SIZE = 2
+// The superblock record's block count is not the device's.
 pub const HEAD_BLOCK_COUNT = 4
+// The superblock record does not start where the device's volume puts its records, `max(4, page)`; set only when the
+// block size agrees.
 pub const HEAD_RECORD_START = 8
 
 // What the group needs of the device's data region.  The geometry is that of
@@ -113,7 +117,7 @@ impl DataStore[mutate] for NoData
 
 // The 32-bit little-endian word at `at` of the page.
 fn le32(var p: ImgPage, at: Int) -> Int
-    (p[at] as Int) | ((p[at + 1] as Int) << 8) | ((p[at + 2] as Int) << 16) | ((p[at + 3] as Int) << 24)
+    p[at] as Int | (p[at + 1] as Int << 8) | (p[at + 2] as Int << 16) | (p[at + 3] as Int << 24)
 
 // The CRC-32C of the `n` bytes at `at` of the page.
 fn crc_of(var p: ImgPage, at: Int, n: Int) -> Int
@@ -136,7 +140,7 @@ fn find_record(var p: ImgPage) -> Int
             if p[off] == (0xFF as u8)
                 off = off + 1
             else
-                let len = (p[off + 2] as Int) | ((p[off + 3] as Int) << 8)
+                let len = p[off + 2] as Int | (p[off + 3] as Int << 8)
                 if off + 4 + len + 4 > HEAD_BYTES
                     return 0 - 1
                 if le32(var p, off + 4 + len) != crc_of(var p, off, 4 + len)

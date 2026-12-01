@@ -12,7 +12,6 @@ use std.bytes
 use bootram
 use hostimg
 use smphdr
-use smpcbor
 use smpstate
 use smpsess
 use smpout
@@ -73,7 +72,7 @@ fn test_responses_leave_the_queue_oldest_first() [mutate]
     test.assert_eq(smpout.front_len(var q), 0)
     for k in 0..3
         t.clear()
-        for i in 0..(10 + k)
+        for i in 0..10 + k
             let _ = t.push((k * 16 + i) as u8)
         test.assert(smpout.push(var q, var t, 10 + k))
     test.assert_eq(smpout.front_len(var q), 10)

@@ -30,7 +30,7 @@ pub const FRAG_BAD_HEADER = 0 - 2
 pub @tier(embedded)
 fn rx_byte(var b: SmpBuf, v: Int) -> Int
     match b.push((v & 0xFF) as u8)
-        Ok(_) => ()
+        Ok(_)  => ()
         Err(_) =>
             b.clear()
             return FRAG_TOO_LARGE

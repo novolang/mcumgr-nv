@@ -93,8 +93,8 @@ fn call(n: Int) -> Int [mutate]
 fn cert_hex() -> Str
     str.join([
         "4e52444301000300030000000200000067452301efcdab89000000000000000029acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
-        "4027dde2aaad07298b275d0ce59ca6ab83fc17aa068f0e26e18a852b0cac79a0e05276625a648ffeb769b418621bee3677470339fd9bb138075e1e397228b90f"
-    ], "")
+        "4027dde2aaad07298b275d0ce59ca6ab83fc17aa068f0e26e18a852b0cac79a0e05276625a648ffeb769b418621bee3677470339fd9bb138075e1e397228b90f"],
+    "")
 
 fn cert() -> Bytes
     bytes.from_hex(cert_hex()) ?? bytes.zeros(0)
