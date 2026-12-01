@@ -5,6 +5,13 @@ All notable changes to mcumgr-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.2.3 — 2026-12-02
+
+### Changed
+
+- The dependency range of crc-nv is `^0.2.0`, that of novoboot is `^0.2.3` and that of novofs is `^0.3.4`, the releases that ask for it: one version of crc-nv is built into a program, so the three ranges move together.  `smpdata` calls `crc.crc32c_start`, `crc.crc32c_step` and `crc.crc32c_finish`, which crc-nv 0.2.0 keeps.  No signature and no answer changes.
+- The device image of `tests/embedded_probe.nv` is 53,940 bytes with crc-nv 0.2.0, the same as with crc-nv 0.1.7 and 0.1.8, and 16 bytes more than the 53,924 bytes with crc-nv 0.1.6.  No function changes its size; the 16 bytes are padding between functions, since the CRC-32C table function lives in the module `crcbits` from crc-nv 0.1.7 on.  Calling `crcbits` directly from `smpdata` gives the same 53,940 bytes.
+
 ## 0.2.2 — 2026-12-02
 
 ### Changed
